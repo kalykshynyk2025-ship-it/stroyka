@@ -53,6 +53,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
   onBackToMenu,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
+  const [webglFailed, setWebglFailed] = useState(false);
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(
     myTeamId ?? city.teams[0]?.id ?? null,
   );
@@ -90,10 +91,16 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       }
     })();
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setWebglFailed(true);
+      return;
+    }
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.06;
@@ -104,6 +111,12 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglFailed(true);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#7CC8FA');
@@ -316,7 +329,11 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     const clock = new THREE.Clock();
 
     function afterDraw(cb: () => void) {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const gl = renderer.getContext() as WebGL2RenderingContext | null;
+      if (!gl || typeof gl.fenceSync !== 'function') {
+        frameId = window.setTimeout(cb, 50);
+        return;
+      }
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
@@ -350,6 +367,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
@@ -362,6 +380,27 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       }
     };
   }, [city.teams]);
+
+  if (webglFailed) {
+    return (
+      <div className="min-h-screen w-full bg-gradient-to-b from-[#7CC8FA] to-[#58BA48] flex items-center justify-center p-6">
+        <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
+          <h2 className="font-display text-xl font-black text-[#2E1065]">
+            3D-карта города недоступна
+          </h2>
+          <p className="text-sm text-slate-700">
+            Ваш браузер не смог инициализировать WebGL для карты города.
+          </p>
+          <button
+            onClick={onBackToMenu}
+            className="px-6 py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+          >
+            Вернуться в меню
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="relative h-screen w-screen overflow-hidden select-none">

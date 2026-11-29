@@ -4,6 +4,7 @@ import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { createInitialCityState } from './shared/cityDefaults.ts';
 import type {
   ChatMessage,
   CityState,
@@ -20,147 +21,6 @@ const PORT = Number(process.env.PORT) || 3000;
 function sanitizeText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
   return input.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, maxLen);
-}
-
-function createInitialCityState(): CityState {
-  const seedTeams: TeamData[] = [
-    {
-      id: 'team-solaris',
-      name: 'Солнечный Квартал',
-      emblem: 'home',
-      color: '#FFB83D',
-      captainId: 'seed-1',
-      openJoin: true,
-      plotIndex: 0,
-      score: 0,
-      level: 1,
-      completedHouse: false,
-      likes: [],
-      votes: [],
-      createdAt: Date.now() - 3600000,
-      joinRequests: [],
-      members: [
-        {
-          id: 'seed-1',
-          name: 'Алина',
-          avatarId: 'artist',
-          color: '#FFB83D',
-          role: 'captain',
-          score: 0,
-          blocksLaunched: 0,
-          blocksOnPlot: 0,
-          online: true,
-        },
-        {
-          id: 'seed-1b',
-          name: 'Максим',
-          avatarId: 'engineer',
-          color: '#7548E8',
-          role: 'helper',
-          score: 0,
-          blocksLaunched: 0,
-          blocksOnPlot: 0,
-          online: true,
-        },
-      ],
-      blocks: [],
-    },
-    {
-      id: 'team-skyline',
-      name: 'Высотники',
-      emblem: 'tower',
-      color: '#48C9D8',
-      captainId: 'seed-2',
-      openJoin: true,
-      plotIndex: 1,
-      score: 0,
-      level: 1,
-      completedHouse: false,
-      likes: [],
-      votes: [],
-      createdAt: Date.now() - 2400000,
-      joinRequests: [],
-      members: [
-        {
-          id: 'seed-2',
-          name: 'Даня',
-          avatarId: 'pilot',
-          color: '#48C9D8',
-          role: 'captain',
-          score: 0,
-          blocksLaunched: 0,
-          blocksOnPlot: 0,
-          online: true,
-        },
-      ],
-      blocks: [],
-    },
-    {
-      id: 'team-craft',
-      name: 'Артель Дуб',
-      emblem: 'hammer',
-      color: '#B7F542',
-      captainId: 'seed-3',
-      openJoin: true,
-      plotIndex: 2,
-      score: 0,
-      level: 1,
-      completedHouse: false,
-      likes: [],
-      votes: [],
-      createdAt: Date.now() - 1200000,
-      joinRequests: [],
-      members: [
-        {
-          id: 'seed-3',
-          name: 'Соня',
-          avatarId: 'captain',
-          color: '#B7F542',
-          role: 'captain',
-          score: 0,
-          blocksLaunched: 0,
-          blocksOnPlot: 0,
-          online: false,
-        },
-      ],
-      blocks: [],
-    },
-  ];
-
-  return {
-    teams: seedTeams,
-    targetHouses: 10,
-    cityChat: [
-      {
-        id: 'city-welcome',
-        channel: 'city',
-        playerId: 'system',
-        playerName: 'Город',
-        playerColor: '#7548E8',
-        avatarId: 'architect',
-        text: 'Добро пожаловать в Общий Город! Все участки чистые — запустите первый блок с рогатки и постройте дом с нуля.',
-        timestamp: Date.now(),
-        kind: 'system',
-      },
-    ],
-    teamChats: {
-      'team-solaris': [
-        {
-          id: 'ts-1',
-          channel: 'team',
-          teamId: 'team-solaris',
-          playerId: 'seed-1',
-          playerName: 'Алина',
-          playerColor: '#FFB83D',
-          avatarId: 'artist',
-          text: 'Площадка пустая и готова! Запустите первый блок из рогатки слева, чтобы начать стройку.',
-          timestamp: Date.now() - 30000,
-          kind: 'chat',
-        },
-      ],
-    },
-    onlinePlayers: [],
-  };
 }
 
 const cityState: CityState = createInitialCityState();
@@ -234,7 +94,7 @@ async function startServer() {
 
   app.get('/api/city', (_req, res) => {
     syncOnlinePlayers();
-    res.json({ city: cityState });
+    res.json({ city: cityState, websocket: true });
   });
 
   // Backwards-compatible room list endpoint for legacy callers
@@ -332,8 +192,15 @@ async function startServer() {
           let nextPlot = 0;
           while (usedPlots.has(nextPlot)) nextPlot += 1;
 
+          const requestedId = sanitizeText(data.teamId, 64);
+          const safeTeamId =
+            /^team-[a-z0-9-]+$/i.test(requestedId) &&
+            !cityState.teams.some((t) => t.id === requestedId)
+              ? requestedId
+              : `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+
           const newTeam: TeamData = {
-            id: `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+            id: safeTeamId,
             name,
             emblem,
             color,

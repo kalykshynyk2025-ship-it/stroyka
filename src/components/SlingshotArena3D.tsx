@@ -122,6 +122,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const [chatInput, setChatInput] = useState('');
   const [inventoryOpen, setInventoryOpen] = useState<boolean>(true);
   const [toast, setToast] = useState('');
+  const [webglFailed, setWebglFailed] = useState(false);
 
   // Inventory stock per shape (reclaimed fallen blocks replenish stock!)
   const [inventory, setInventory] = useState<Record<ShapeId, number>>(() => {
@@ -414,10 +415,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
     })();
 
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setWebglFailed(true);
+      return;
+    }
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.06;
@@ -428,6 +435,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+      setWebglFailed(true);
+    };
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#77C6FA');
@@ -714,7 +727,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     let syncCounter = 0;
 
     function afterDraw(cb: () => void) {
-      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const gl = renderer.getContext() as WebGL2RenderingContext | null;
+      if (!gl || typeof gl.fenceSync !== 'function') {
+        frameId = window.setTimeout(cb, 50);
+        return;
+      }
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
@@ -1037,6 +1054,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       bank.dispose();
       envTex.dispose();
       grassGeo.dispose();
@@ -1199,6 +1217,27 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const activeMessages = chatTab === 'team' ? teamChat : cityChat;
   const liked = team.likes.includes(player.id);
   const voted = team.votes.includes(player.id);
+
+  if (webglFailed) {
+    return (
+      <div className="min-h-screen w-full bg-gradient-to-b from-[#77C6FA] to-[#58BA48] flex items-center justify-center p-6">
+        <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
+          <h2 className="font-display text-xl font-black text-[#2E1065]">
+            3D-графика временно недоступна
+          </h2>
+          <p className="text-sm text-slate-700">
+            Ваш браузер не смог инициализировать WebGL для 3D-арены. Попробуйте обновить страницу или включить аппаратное ускорение.
+          </p>
+          <button
+            onClick={onBackToMenu}
+            className="px-6 py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+          >
+            Вернуться в меню
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="relative h-screen w-screen overflow-hidden select-none">
