@@ -207,13 +207,14 @@ export function findBestMagneticTarget(
       }
 
       // Compute flush target center for block A against socket B along _normWorldB
+      // Use 0.016m clearance so dynamic Cannon bodies never overlap and get solver-ejected
       const halfAAlongNormal = halfExtentsA[bestAxisIdx];
       _candCenter
         .copy(_sockWorldB)
-        .addScaledVector(_normWorldB, halfAAlongNormal + 0.008);
+        .addScaledVector(_normWorldB, halfAAlongNormal + 0.016);
 
       // Keep above foundation top (pad top = 0.40)
-      if (_candCenter.y - halfExtentsA[1] < 0.38) continue;
+      if (_candCenter.y - halfExtentsA[1] < 0.39) continue;
 
       const distToCenter = _posA.distanceTo(_candCenter);
       if (distToCenter > magnetRange) continue;

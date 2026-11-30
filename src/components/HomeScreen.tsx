@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  ShoppingBag,
   Trash2,
   User,
   UserPlus,
@@ -31,6 +32,8 @@ import {
 } from '../../shared/catalog.ts';
 import type {
   CityState,
+  HouseMilestone,
+  MaterialStockKey,
   PlayerProfile,
   PublicPlayer,
   TeamData,
@@ -47,6 +50,7 @@ import {
   LogoTowerIcon,
 } from './ArcadeUI.tsx';
 import { PlayerAvatar } from './GameIcons.tsx';
+import { MaterialsShopModal } from './MaterialsShopModal.tsx';
 import { MenuScene3D } from './MenuScene3D.tsx';
 
 interface HomeScreenProps {
@@ -93,6 +97,16 @@ interface HomeScreenProps {
   onClearAppError?: () => void;
   onOpenTeams: (tab: 'teams' | 'create' | 'manage' | 'leaderboard') => void;
   onOpenCityMap: () => void;
+  onBuyMaterial: (
+    teamId: string,
+    key: MaterialStockKey,
+    quantity: number,
+    balanceType: 'team' | 'personal',
+  ) => Promise<{ ok: boolean; message: string }>;
+  onClaimMilestoneReward?: (
+    teamId: string,
+    milestoneId: HouseMilestone['id'],
+  ) => Promise<{ ok: boolean; message: string }>;
   authEmailHint?: string;
   authNameHint?: string;
 }
@@ -104,7 +118,8 @@ type ModalKind =
   | 'profile'
   | 'collection'
   | 'results'
-  | 'invites';
+  | 'invites'
+  | 'shop';
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   authReady,
@@ -137,6 +152,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onClearAppError,
   onOpenTeams,
   onOpenCityMap,
+  onBuyMaterial,
+  onClaimMilestoneReward,
   authEmailHint = '',
   authNameHint = '',
 }) => {
@@ -436,6 +453,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 <span>Приглашения ({incomingInvites.length})</span>
               </button>
             )}
+
+            <button
+              onClick={() => requireAuthThen(() => setModal('shop'))}
+              title="Магазин материалов"
+              className="h-11 px-3.5 rounded-2xl bg-[#FFB83D] border-2 border-white text-[#3B1805] font-display font-black text-xs sm:text-sm flex items-center gap-1.5 shadow-[0_4px_0_#C97C10] cursor-pointer"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span>Магазин</span>
+            </button>
 
             {profile && (
               <button
@@ -1601,6 +1627,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {modal === 'shop' && profile && (
+        <MaterialsShopModal
+          team={myTeam}
+          player={profile}
+          onBuyMaterial={onBuyMaterial}
+          onClaimMilestoneReward={onClaimMilestoneReward}
+          onOpenTeams={() => onOpenTeams('teams')}
+          onClose={() => setModal(null)}
+        />
       )}
     </div>
   );

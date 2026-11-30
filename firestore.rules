@@ -74,13 +74,15 @@ service cloud.firestore {
 
     function isValidTeam(data) {
       return data.keys().hasAll(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'blueprintId', 'materials', 'slingshotSlots', 'likes', 'votes', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'projectId', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId', 'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'likes', 'votes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'projectId', 'name', 'emblem', 'color', 'captainId', 'creatorUid', 'creatorName', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId', 'materials', 'claimedMilestones', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'likes', 'votes', 'createdAt', 'updatedAt'])
         && isValidId(data.id) && data.id.size() <= 64
         && (!('projectId' in data) || data.projectId == null || (isValidId(data.projectId) && data.projectId.size() <= 64))
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 32
         && data.emblem is string && data.emblem.size() >= 1 && data.emblem.size() <= 24
         && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
         && isValidId(data.captainId)
+        && (!('creatorUid' in data) || data.creatorUid == null || isValidId(data.creatorUid))
+        && (!('creatorName' in data) || data.creatorName == null || (data.creatorName is string && data.creatorName.size() >= 1 && data.creatorName.size() <= 24))
         && data.openJoin is bool
         && data.plotIndex is number && data.plotIndex >= 0 && data.plotIndex <= 500
         && data.score is number && data.score >= 0 && data.score <= 10000000
@@ -90,6 +92,7 @@ service cloud.firestore {
         && (!('currentTurnPlayerId' in data) || data.currentTurnPlayerId == null || (data.currentTurnPlayerId is string && data.currentTurnPlayerId.size() <= 128))
         && data.blueprintId is string && data.blueprintId.size() >= 1 && data.blueprintId.size() <= 80
         && data.materials is map && data.materials.size() <= 30
+        && (!('claimedMilestones' in data) || (data.claimedMilestones is list && data.claimedMilestones.size() <= 20 && (data.claimedMilestones.size() == 0 || data.claimedMilestones[0] is string)))
         && data.slingshotSlots is list && data.slingshotSlots.size() >= 4 && data.slingshotSlots.size() <= 16 && data.slingshotSlots[0] is map
         && (!('timer' in data) || data.timer == null || data.timer is map)
         && (!('election' in data) || data.election == null || data.election is map)
@@ -224,7 +227,25 @@ service cloud.firestore {
         && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 24
         && data.delta is number && data.delta >= -5000 && data.delta <= 5000
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 120
-        && data.category in ['accuracy', 'blueprint', 'timer_bonus', 'timer_penalty', 'shop', 'launch', 'dynamite', 'election', 'project_reset']
+        && data.category in ['accuracy', 'blueprint', 'timer_bonus', 'timer_penalty', 'shop', 'milestone', 'launch', 'dynamite', 'election', 'project_reset']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTeamPurchase(data) {
+      return data.keys().hasAll(['id', 'teamId', 'buyerUid', 'buyerName', 'itemKey', 'itemName', 'quantity', 'packSize', 'totalUnits', 'unitPrice', 'totalCost', 'balanceType', 'createdAt'])
+        && data.keys().hasOnly(['id', 'teamId', 'buyerUid', 'buyerName', 'itemKey', 'itemName', 'quantity', 'packSize', 'totalUnits', 'unitPrice', 'totalCost', 'balanceType', 'createdAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && isValidId(data.buyerUid)
+        && data.buyerName is string && data.buyerName.size() >= 1 && data.buyerName.size() <= 24
+        && data.itemKey is string && data.itemKey.size() >= 1 && data.itemKey.size() <= 32
+        && data.itemName is string && data.itemName.size() >= 1 && data.itemName.size() <= 48
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 20
+        && data.packSize is number && data.packSize >= 1 && data.packSize <= 50
+        && data.totalUnits is number && data.totalUnits == data.quantity * data.packSize
+        && data.unitPrice is number && data.unitPrice >= 1 && data.unitPrice <= 500
+        && data.totalCost is number && data.totalCost == data.quantity * data.unitPrice
+        && data.balanceType in ['team', 'personal']
         && data.createdAt is timestamp;
     }
 
@@ -315,11 +336,11 @@ service cloud.firestore {
           (isTeamCaptain(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'projectId', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'score', 'level',
             'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId',
-            'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
+            'materials', 'claimedMilestones', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
           ]))
           || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'captainId', 'score', 'level', 'completedHouse', 'currentTurnPlayerId',
-            'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
+            'materials', 'claimedMilestones', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
           ]))
           || (existsAfter(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid))
             && incoming().diff(existing()).affectedKeys().hasOnly(['slingshotSlots', 'currentTurnPlayerId', 'updatedAt']))
@@ -496,6 +517,21 @@ service cloud.firestore {
           && incoming().createdAt == request.time;
         allow update: if false;
         allow delete: if isSignedIn() && isValidId(teamId) && isValidId(logId) && isTeamCaptain(teamId);
+      }
+
+      match /purchases/{purchaseId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(purchaseId) && isTeamMember(teamId);
+        allow list: if isSignedIn() && isValidId(teamId) && isTeamMember(teamId);
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(purchaseId)
+          && isTeamMember(teamId)
+          && isValidTeamPurchase(incoming())
+          && incoming().id == purchaseId
+          && incoming().teamId == teamId
+          && incoming().buyerUid == request.auth.uid
+          && (incoming().balanceType == 'personal' || isTeamCaptain(teamId))
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(purchaseId) && isTeamCaptain(teamId);
       }
 
       match /chat/{msgId} {

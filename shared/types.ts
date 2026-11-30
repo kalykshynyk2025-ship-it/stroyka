@@ -39,6 +39,31 @@ export type MaterialId =
 
 export type MaterialStockKey = ShapeId | 'dynamite';
 
+export type ShopCategoryId =
+  | 'bricks'
+  | 'wood'
+  | 'metal'
+  | 'glass'
+  | 'doors_roofs'
+  | 'decor'
+  | 'dynamite';
+
+export interface TeamPurchase {
+  id: string;
+  teamId: string;
+  buyerUid: string;
+  buyerName: string;
+  itemKey: MaterialStockKey;
+  itemName: string;
+  quantity: number;
+  packSize: number;
+  totalUnits: number;
+  unitPrice: number;
+  totalCost: number;
+  balanceType: 'team' | 'personal';
+  createdAt: number;
+}
+
 export type TeamRole = 'captain' | 'helper' | 'member';
 
 export type BuildMode = 'turn_based' | 'free';
@@ -156,6 +181,7 @@ export interface ScoreLogEntry {
     | 'timer_bonus'
     | 'timer_penalty'
     | 'shop'
+    | 'milestone'
     | 'launch'
     | 'dynamite'
     | 'election'
@@ -294,6 +320,8 @@ export interface TeamData {
   emblem: string;
   color: string;
   captainId: string;
+  creatorUid?: string;
+  creatorName?: string;
   openJoin: boolean;
   plotIndex: number;
   score: number;
@@ -302,6 +330,8 @@ export interface TeamData {
   currentTurnPlayerId: string | null;
   blueprintId: string;
   materials: Record<MaterialStockKey, number>;
+  claimedMilestones?: string[];
+  purchases?: TeamPurchase[];
   slingshotSlots: SlingshotSlot[];
   timer: BuildTimer | null;
   election: CaptainElection | null;

@@ -280,6 +280,42 @@ export function createElementMesh3D(
   return group;
 }
 
+export function createDynamiteMesh3D(): THREE.Group {
+  const group = new THREE.Group();
+  const redMat = new THREE.MeshStandardMaterial({ color: '#DC2626', roughness: 0.42, metalness: 0.08 });
+  const bandMat = new THREE.MeshStandardMaterial({ color: '#1F2937', roughness: 0.6, metalness: 0.3 });
+  const tipMat = new THREE.MeshStandardMaterial({ color: '#FACC15', emissive: '#EA580C', emissiveIntensity: 0.55, roughness: 0.3 });
+  const fuseMat = new THREE.MeshStandardMaterial({ color: '#D6C3A5', roughness: 0.9 });
+
+  const offsets: [number, number][] = [
+    [-0.1, -0.06],
+    [0.1, -0.06],
+    [0, 0.09],
+  ];
+  for (const [ox, oz] of offsets) {
+    const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.085, 0.085, 0.68, 14), redMat);
+    stick.position.set(ox, 0, oz);
+    stick.castShadow = true;
+    group.add(stick);
+  }
+  for (const by of [-0.18, 0.18]) {
+    const band = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.06, 0.34), bandMat);
+    band.position.set(0, by, 0.015);
+    band.castShadow = true;
+    group.add(band);
+  }
+  const fuse = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.24, 8), fuseMat);
+  fuse.position.set(0, 0.44, 0.02);
+  fuse.rotation.z = 0.28;
+  group.add(fuse);
+
+  const spark = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), tipMat);
+  spark.position.set(-0.04, 0.56, 0.02);
+  group.add(spark);
+
+  return group;
+}
+
 export function createCannonBodyForElement(
   shapeId: ShapeId,
   materialId: MaterialId,
@@ -317,8 +353,11 @@ export function createCannonBodyForElement(
     material: cannonMat,
     position: new CANNON.Vec3(...position),
     quaternion: new CANNON.Quaternion(...quaternion),
-    linearDamping: 0.08,
-    angularDamping: 0.22,
+    linearDamping: 0.22,
+    angularDamping: 0.45,
+    allowSleep: true,
+    sleepSpeedLimit: 0.22,
+    sleepTimeLimit: 0.45,
   });
   body.addShape(shape);
   return body;

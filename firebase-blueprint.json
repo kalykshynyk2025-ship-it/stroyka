@@ -49,6 +49,8 @@
         "emblem": { "type": "string", "minLength": 1, "maxLength": 24 },
         "color": { "type": "string", "minLength": 4, "maxLength": 16 },
         "captainId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "creatorName": { "type": "string", "minLength": 1, "maxLength": 24 },
         "openJoin": { "type": "boolean" },
         "plotIndex": { "type": "number" },
         "score": { "type": "number" },
@@ -58,6 +60,7 @@
         "currentTurnPlayerId": { "type": "string", "maxLength": 128 },
         "blueprintId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "materials": { "type": "object" },
+        "claimedMilestones": { "type": "array" },
         "slingshotSlots": { "type": "array" },
         "timer": { "type": "object" },
         "election": { "type": "object" },
@@ -213,10 +216,31 @@
         "playerName": { "type": "string", "minLength": 1, "maxLength": 24 },
         "delta": { "type": "number" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "category": { "type": "string", "enum": ["accuracy", "blueprint", "timer_bonus", "timer_penalty", "shop", "launch", "dynamite", "election", "project_reset"] },
+        "category": { "type": "string", "enum": ["accuracy", "blueprint", "timer_bonus", "timer_penalty", "shop", "milestone", "launch", "dynamite", "election", "project_reset"] },
         "createdAt": { "type": "object" }
       },
       "required": ["id", "teamId", "playerId", "playerName", "delta", "reason", "category", "createdAt"]
+    },
+    "TeamPurchase": {
+      "title": "TeamPurchase",
+      "description": "Verified shop purchase record adding materials to the shared team warehouse.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "itemKey": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "itemName": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "quantity": { "type": "number" },
+        "packSize": { "type": "number" },
+        "totalUnits": { "type": "number" },
+        "unitPrice": { "type": "number" },
+        "totalCost": { "type": "number" },
+        "balanceType": { "type": "string", "enum": ["team", "personal"] },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "teamId", "buyerUid", "buyerName", "itemKey", "itemName", "quantity", "packSize", "totalUnits", "unitPrice", "totalCost", "balanceType", "createdAt"]
     },
     "ChatMessageDoc": {
       "title": "ChatMessageDoc",
@@ -288,6 +312,10 @@
     "/teams/{teamId}/scoreLogs/{logId}": {
       "schema": { "$ref": "#/entities/ScoreLog" },
       "description": "Points award and deduction history for the team."
+    },
+    "/teams/{teamId}/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/TeamPurchase" },
+      "description": "Verified shop purchase records for the team warehouse."
     },
     "/teams/{teamId}/chat/{msgId}": {
       "schema": { "$ref": "#/entities/ChatMessageDoc" },

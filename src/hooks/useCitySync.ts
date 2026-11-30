@@ -38,9 +38,11 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import {
+  ACHIEVEMENT_MATERIAL_REWARDS,
   AVATARS,
   createDefaultSlingshotSlots,
   createInitialTeamMaterials,
+  evaluateHouseMilestones,
   PLAYER_COLORS,
   SHOP_ITEMS,
 } from '../../shared/catalog.ts';
@@ -55,6 +57,7 @@ import type {
   CustomBlueprint,
   DynamiteLockState,
   DynamiteMode,
+  HouseMilestone,
   JoinRequest,
   MaterialId,
   MaterialStockKey,
@@ -68,6 +71,7 @@ import type {
   TeamInvite,
   TeamMember,
   TeamPlayerPresence,
+  TeamPurchase,
 } from '../../shared/types.ts';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase.ts';
 
@@ -87,7 +91,7 @@ function tsToMs(val: unknown): number {
 
 type RawTeamData = Omit<
   TeamData,
-  'members' | 'joinRequests' | 'blocks' | 'scoreLogs' | 'customBlueprints' | 'presence'
+  'members' | 'joinRequests' | 'blocks' | 'scoreLogs' | 'customBlueprints' | 'presence' | 'purchases'
 >;
 
 function parseTeamDoc(id: string, v: Record<string, unknown>): RawTeamData {
@@ -104,6 +108,8 @@ function parseTeamDoc(id: string, v: Record<string, unknown>): RawTeamData {
     emblem: String(v.emblem || 'home'),
     color: String(v.color || '#7548E8'),
     captainId: String(v.captainId || ''),
+    creatorUid: v.creatorUid ? String(v.creatorUid) : (v.captainId ? String(v.captainId) : undefined),
+    creatorName: v.creatorName ? String(v.creatorName) : undefined,
     openJoin: Boolean(v.openJoin),
     plotIndex: Number(v.plotIndex ?? 0),
     score: Number(v.score ?? 0),
@@ -113,6 +119,7 @@ function parseTeamDoc(id: string, v: Record<string, unknown>): RawTeamData {
     currentTurnPlayerId: v.currentTurnPlayerId ? String(v.currentTurnPlayerId) : null,
     blueprintId: String(v.blueprintId || 'cottage'),
     materials,
+    claimedMilestones: Array.isArray(v.claimedMilestones) ? v.claimedMilestones.map(String) : [],
     slingshotSlots: Array.isArray(v.slingshotSlots)
       ? (v.slingshotSlots as SlingshotSlot[])
       : createDefaultSlingshotSlots(),
@@ -197,6 +204,7 @@ export function useCitySync({
   const [blocksByTeam, setBlocksByTeam] = useState<Record<string, PlacedBlock3D[]>>({});
   const [customBlueprintsByTeam, setCustomBlueprintsByTeam] = useState<Record<string, CustomBlueprint[]>>({});
   const [scoreLogsByTeam, setScoreLogsByTeam] = useState<Record<string, ScoreLogEntry[]>>({});
+  const [purchasesByTeam, setPurchasesByTeam] = useState<Record<string, TeamPurchase[]>>({});
   const [teamChats, setTeamChats] = useState<Record<string, ChatMessage[]>>({});
   const [cityChat, setCityChat] = useState<ChatMessage[]>([]);
   const [targetHouses, setTargetHouses] = useState<number>(10);
@@ -215,6 +223,8 @@ export function useCitySync({
 
   const cityRef = useRef<CityState | null>(null);
   const creatingProfileUidRef = useRef<string | null>(null);
+  const createTeamInFlightRef = useRef<Promise<string> | null>(null);
+  const buyInFlightRef = useRef<boolean>(false);
   const prevBlockIdsRef = useRef<Record<string, Set<string>>>({});
   const localLaunchedBlocksRef = useRef<Record<string, PlacedBlock3D>>({});
   const launchSeqRef = useRef<number>(0);
@@ -271,6 +281,7 @@ export function useCitySync({
         setBlocksByTeam({});
         setCustomBlueprintsByTeam({});
         setScoreLogsByTeam({});
+        setPurchasesByTeam({});
         setTeamChats({});
         setCityChat([]);
         setIncomingInvites([]);
@@ -859,6 +870,7 @@ export function useCitySync({
 
     const isMemberOfSub = (membersByTeam[subscribedTeamId] ?? []).some((m) => m.id === authUser.uid);
     let unsubChat: (() => void) | null = null;
+    let unsubPurchases: (() => void) | null = null;
     if (isMemberOfSub) {
       const chatPath = `teams/${subscribedTeamId}/chat`;
       unsubChat = onSnapshot(
@@ -889,12 +901,40 @@ export function useCitySync({
         },
         (err) => handleFirestoreError(err, OperationType.LIST, chatPath),
       );
+
+      const purchasesPath = `teams/${subscribedTeamId}/purchases`;
+      unsubPurchases = onSnapshot(
+        query(collection(db, 'teams', subscribedTeamId, 'purchases'), orderBy('createdAt', 'desc'), limit(60)),
+        (snap) => {
+          const list: TeamPurchase[] = snap.docs.map((d) => {
+            const v = d.data();
+            return {
+              id: String(v.id || d.id),
+              teamId: subscribedTeamId,
+              buyerUid: String(v.buyerUid || ''),
+              buyerName: String(v.buyerName || 'Игрок'),
+              itemKey: String(v.itemKey || 'brick_block') as MaterialStockKey,
+              itemName: String(v.itemName || 'Материал'),
+              quantity: Number(v.quantity ?? 1),
+              packSize: Number(v.packSize ?? 1),
+              totalUnits: Number(v.totalUnits ?? 1),
+              unitPrice: Number(v.unitPrice ?? 0),
+              totalCost: Number(v.totalCost ?? 0),
+              balanceType: v.balanceType === 'personal' ? 'personal' : 'team',
+              createdAt: tsToMs(v.createdAt),
+            };
+          });
+          setPurchasesByTeam((prev) => ({ ...prev, [subscribedTeamId]: list }));
+        },
+        (err) => handleFirestoreError(err, OperationType.LIST, purchasesPath),
+      );
     }
 
     return () => {
       unsubLogs();
       unsubPresence();
       unsubChat?.();
+      unsubPurchases?.();
     };
   }, [authReady, authUser, Boolean(profile), subscribedTeamId, membersByTeam[subscribedTeamId ?? '']?.length]);
 
@@ -1025,8 +1065,12 @@ export function useCitySync({
         };
       });
 
+      const captainMember = members.find((m) => m.id === t.captainId) ?? members[0];
       return {
         ...t,
+        creatorName: t.creatorName || captainMember?.name || 'Строитель',
+        claimedMilestones: t.claimedMilestones ?? [],
+        purchases: purchasesByTeam[t.id] ?? [],
         members,
         presence: teamPresence,
         joinRequests: requestsByTeam[t.id] ?? [],
@@ -1052,6 +1096,7 @@ export function useCitySync({
     requestsByTeam,
     blocksByTeam,
     scoreLogsByTeam,
+    purchasesByTeam,
     customBlueprintsByTeam,
     targetHouses,
     cityChat,
@@ -1420,29 +1465,50 @@ export function useCitySync({
       });
 
       const remaining = team.members.filter((m) => m.id !== p.id);
-      const updatedSlots = team.slingshotSlots.map((s) =>
-        s.playerId === p.id ? { ...s, playerId: null } : s,
-      );
-      let nextCapId = team.captainId;
-      if (team.captainId === p.id && remaining.length > 0) {
-        const nextCap = remaining.find((m) => m.role === 'helper') ?? remaining[0];
-        nextCapId = nextCap.id;
-        batch.update(doc(db, 'teams', teamId, 'members', nextCap.id), {
-          role: 'captain',
+      if (remaining.length === 0 && team.captainId === p.id) {
+        // Delete abandoned 0-member team cleanly so empty duplicates never remain in the team list
+        batch.delete(doc(db, 'teams', teamId));
+      } else {
+        const updatedSlots = team.slingshotSlots.map((s) =>
+          s.playerId === p.id ? { ...s, playerId: null } : s,
+        );
+        let nextCapId = team.captainId;
+        if (team.captainId === p.id && remaining.length > 0) {
+          const nextCap = remaining.find((m) => m.role === 'helper') ?? remaining[0];
+          nextCapId = nextCap.id;
+          batch.update(doc(db, 'teams', teamId, 'members', nextCap.id), {
+            role: 'captain',
+            updatedAt: serverTimestamp(),
+          });
+        }
+        const nextTurn =
+          team.currentTurnPlayerId === p.id ? (remaining[0]?.id ?? null) : team.currentTurnPlayerId;
+        batch.update(doc(db, 'teams', teamId), {
+          captainId: nextCapId,
+          slingshotSlots: updatedSlots,
+          currentTurnPlayerId: nextTurn,
           updatedAt: serverTimestamp(),
         });
       }
-      const nextTurn =
-        team.currentTurnPlayerId === p.id ? (remaining[0]?.id ?? null) : team.currentTurnPlayerId;
-      batch.update(doc(db, 'teams', teamId), {
-        captainId: nextCapId,
-        slingshotSlots: updatedSlots,
-        currentTurnPlayerId: nextTurn,
-        updatedAt: serverTimestamp(),
-      });
 
       try {
         await batch.commit();
+        if (remaining.length === 0 && team.captainId === p.id) {
+          setQueryTeams((prev) => prev.filter((t) => t.id !== teamId));
+          setCaptainTeamsById((prev) => {
+            if (!(teamId in prev)) return prev;
+            const next = { ...prev };
+            delete next[teamId];
+            return next;
+          });
+          setExtraTeamsById((prev) => {
+            if (!(teamId in prev)) return prev;
+            const next = { ...prev };
+            delete next[teamId];
+            return next;
+          });
+        }
+        setMyMemberTeamIds((prev) => prev.filter((id) => id !== teamId));
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `teams/${teamId}/members/${p.id}`);
       }
@@ -1451,7 +1517,7 @@ export function useCitySync({
   );
 
   const createTeam = useCallback(
-    async (params: {
+    (params: {
       name: string;
       emblem: string;
       color: string;
@@ -1459,155 +1525,175 @@ export function useCitySync({
       blueprintId?: string;
       buildMode?: BuildMode;
     }): Promise<string> => {
-      const p = profileRef.current;
-      if (!p) throw new Error('Войдите в аккаунт.');
-      if (myTeamIdFromMembers) {
-        await leaveTeam(myTeamIdFromMembers);
-      }
-      const teamId = `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-      const projectId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
-      const cleanRawName = sanitizeText(params.name, 32);
-      const fallbackName = sanitizeText(`Участок ${p.name}`, 32);
-      const name =
-        cleanRawName.length >= 2
-          ? cleanRawName
-          : fallbackName.length >= 2
-            ? fallbackName
-            : 'Команда Стройка';
-      const safeMemberName = p.name.trim().length >= 2 ? sanitizeText(p.name, 24) : 'Строитель';
-      const safeMemberScore = Math.max(0, Math.min(1000000, Math.round(Number(p.points) || 100)));
-      const emblem = sanitizeText(params.emblem, 24) || 'home';
-      const color = sanitizeText(params.color, 16) || p.color || '#7548E8';
-      const usedPlots = new Set((cityRef.current?.teams ?? city.teams).map((t) => t.plotIndex));
-      let nextPlot = 0;
-      while (usedPlots.has(nextPlot)) nextPlot += 1;
-
-      const slots = createDefaultSlingshotSlots();
-      slots[0].playerId = p.id;
-      const initialMaterials = createInitialTeamMaterials();
-      const chosenBlueprint = params.blueprintId ?? 'cottage';
-      const chosenBuildMode: BuildMode = params.buildMode === 'turn_based' ? 'turn_based' : 'free';
-      const openJoinVal = params.openJoin !== false;
-
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'teams', teamId), {
-        id: teamId,
-        projectId,
-        name,
-        emblem,
-        color,
-        captainId: p.id,
-        openJoin: openJoinVal,
-        plotIndex: nextPlot,
-        score: 0,
-        level: 1,
-        completedHouse: false,
-        buildMode: chosenBuildMode,
-        currentTurnPlayerId: p.id,
-        blueprintId: chosenBlueprint,
-        materials: initialMaterials,
-        slingshotSlots: slots,
-        timer: null,
-        election: null,
-        dynamiteLock: null,
-        likes: [],
-        votes: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.set(doc(db, 'teams', teamId, 'members', p.id), {
-        uid: p.id,
-        teamId,
-        name: safeMemberName,
-        avatarId: p.avatarId,
-        color: p.color,
-        role: 'captain',
-        slingshotSlotId: slots[0].id,
-        score: safeMemberScore,
-        blocksLaunched: 0,
-        blocksOnPlot: 0,
-        accuracyHits: 0,
-        joinedAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      batch.update(doc(db, 'publicPlayers', p.id), {
-        teamId,
-        updatedAt: serverTimestamp(),
-      });
-
-      const chatId = `tc-init-${Date.now().toString(36)}`;
-      batch.set(doc(db, 'teams', teamId, 'chat', chatId), {
-        id: chatId,
-        channel: 'team',
-        teamId,
-        playerId: p.id,
-        playerName: safeMemberName,
-        playerColor: color,
-        avatarId: p.avatarId,
-        text: `Команда «${name}» получила участок #${nextPlot + 1}. Стройка открыта!`,
-        kind: 'system',
-        createdAt: serverTimestamp(),
-      });
-
-      try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, `teams/${teamId}`);
+      if (createTeamInFlightRef.current) {
+        return createTeamInFlightRef.current;
       }
 
-      // Immediately reflect created team & captain membership locally before onSnapshot settles
-      const nowMs = Date.now();
-      const newTeamObj: RawTeamData = {
-        id: teamId,
-        projectId,
-        name,
-        emblem,
-        color,
-        captainId: p.id,
-        openJoin: openJoinVal,
-        plotIndex: nextPlot,
-        score: 0,
-        level: 1,
-        completedHouse: false,
-        buildMode: chosenBuildMode,
-        currentTurnPlayerId: p.id,
-        blueprintId: chosenBlueprint,
-        materials: initialMaterials,
-        slingshotSlots: slots,
-        timer: null,
-        election: null,
-        dynamiteLock: null,
-        likes: [],
-        votes: [],
-        createdAt: nowMs,
-      };
-      setCaptainTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
-      setExtraTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
-      setMyMemberTeamIds((prev) => (prev.includes(teamId) ? prev : [...prev, teamId]));
-      setMembersByTeam((prev) => ({
-        ...prev,
-        [teamId]: [
-          {
-            id: p.id,
-            name: safeMemberName,
-            avatarId: p.avatarId,
-            color: p.color,
-            role: 'captain',
-            slingshotSlotId: slots[0].id,
-            score: safeMemberScore,
-            blocksLaunched: 0,
-            blocksOnPlot: 0,
-            accuracyHits: 0,
-            online: true,
-          },
-        ],
-      }));
+      const task = (async () => {
+        const p = profileRef.current;
+        if (!p) throw new Error('Войдите в аккаунт.');
 
-      return teamId;
+        const existingTid = myTeamIdFromMembers ?? (await resolveExistingTeamId());
+        if (existingTid) {
+          await leaveTeam(existingTid);
+        }
+
+        const teamId = `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const projectId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+        const cleanRawName = sanitizeText(params.name, 32);
+        const fallbackName = sanitizeText(`Участок ${p.name}`, 32);
+        const name =
+          cleanRawName.length >= 2
+            ? cleanRawName
+            : fallbackName.length >= 2
+              ? fallbackName
+              : 'Команда Стройка';
+        const safeMemberName = p.name.trim().length >= 2 ? sanitizeText(p.name, 24) : 'Строитель';
+        const safeMemberScore = Math.max(0, Math.min(1000000, Math.round(Number(p.points) || 100)));
+        const emblem = sanitizeText(params.emblem, 24) || 'home';
+        const color = sanitizeText(params.color, 16) || p.color || '#7548E8';
+        const usedPlots = new Set((cityRef.current?.teams ?? city.teams).map((t) => t.plotIndex));
+        let nextPlot = 0;
+        while (usedPlots.has(nextPlot)) nextPlot += 1;
+
+        const slots = createDefaultSlingshotSlots();
+        slots[0].playerId = p.id;
+        const initialMaterials = createInitialTeamMaterials();
+        const chosenBlueprint = params.blueprintId ?? 'cottage';
+        const chosenBuildMode: BuildMode = params.buildMode === 'turn_based' ? 'turn_based' : 'free';
+        const openJoinVal = params.openJoin !== false;
+
+        const batch = writeBatch(db);
+        batch.set(doc(db, 'teams', teamId), {
+          id: teamId,
+          projectId,
+          name,
+          emblem,
+          color,
+          captainId: p.id,
+          creatorUid: p.id,
+          creatorName: safeMemberName,
+          openJoin: openJoinVal,
+          plotIndex: nextPlot,
+          score: 0,
+          level: 1,
+          completedHouse: false,
+          buildMode: chosenBuildMode,
+          currentTurnPlayerId: p.id,
+          blueprintId: chosenBlueprint,
+          materials: initialMaterials,
+          claimedMilestones: [],
+          slingshotSlots: slots,
+          timer: null,
+          election: null,
+          dynamiteLock: null,
+          likes: [],
+          votes: [],
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        batch.set(doc(db, 'teams', teamId, 'members', p.id), {
+          uid: p.id,
+          teamId,
+          name: safeMemberName,
+          avatarId: p.avatarId,
+          color: p.color,
+          role: 'captain',
+          slingshotSlotId: slots[0].id,
+          score: safeMemberScore,
+          blocksLaunched: 0,
+          blocksOnPlot: 0,
+          accuracyHits: 0,
+          joinedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        batch.update(doc(db, 'publicPlayers', p.id), {
+          teamId,
+          updatedAt: serverTimestamp(),
+        });
+
+        const chatId = `tc-init-${Date.now().toString(36)}`;
+        batch.set(doc(db, 'teams', teamId, 'chat', chatId), {
+          id: chatId,
+          channel: 'team',
+          teamId,
+          playerId: p.id,
+          playerName: safeMemberName,
+          playerColor: color,
+          avatarId: p.avatarId,
+          text: `Команда «${name}» получила участок #${nextPlot + 1}. Стройка открыта!`,
+          kind: 'system',
+          createdAt: serverTimestamp(),
+        });
+
+        try {
+          await batch.commit();
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `teams/${teamId}`);
+        }
+
+        // Immediately reflect created team & captain membership locally before onSnapshot settles
+        const nowMs = Date.now();
+        const newTeamObj: RawTeamData = {
+          id: teamId,
+          projectId,
+          name,
+          emblem,
+          color,
+          captainId: p.id,
+          creatorUid: p.id,
+          creatorName: safeMemberName,
+          openJoin: openJoinVal,
+          plotIndex: nextPlot,
+          score: 0,
+          level: 1,
+          completedHouse: false,
+          buildMode: chosenBuildMode,
+          currentTurnPlayerId: p.id,
+          blueprintId: chosenBlueprint,
+          materials: initialMaterials,
+          claimedMilestones: [],
+          slingshotSlots: slots,
+          timer: null,
+          election: null,
+          dynamiteLock: null,
+          likes: [],
+          votes: [],
+          createdAt: nowMs,
+        };
+        setCaptainTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
+        setExtraTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
+        setMyMemberTeamIds((prev) => (prev.includes(teamId) ? prev : [...prev, teamId]));
+        setMembersByTeam((prev) => ({
+          ...prev,
+          [teamId]: [
+            {
+              id: p.id,
+              name: safeMemberName,
+              avatarId: p.avatarId,
+              color: p.color,
+              role: 'captain',
+              slingshotSlotId: slots[0].id,
+              score: safeMemberScore,
+              blocksLaunched: 0,
+              blocksOnPlot: 0,
+              accuracyHits: 0,
+              online: true,
+            },
+          ],
+        }));
+
+        return teamId;
+      })().finally(() => {
+        createTeamInFlightRef.current = null;
+      });
+
+      createTeamInFlightRef.current = task;
+      return task;
     },
-    [city.teams, myTeamIdFromMembers, leaveTeam],
+    [city.teams, myTeamIdFromMembers, resolveExistingTeamId, leaveTeam],
   );
 
   const requestJoinTeam = useCallback(
@@ -2754,7 +2840,7 @@ export function useCitySync({
         throw new Error('Только капитан может удалить команду.');
       }
 
-      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs', 'customBlueprints', 'presence'] as const;
+      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs', 'purchases', 'customBlueprints', 'presence'] as const;
       const refsToDelete = [];
       for (const sub of subNames) {
         const snap = await getDocs(collection(db, 'teams', teamId, sub));
@@ -2920,54 +3006,205 @@ export function useCitySync({
   );
 
   const buyMaterialPack = useCallback(
-    async (teamId: string, key: MaterialStockKey): Promise<{ ok: boolean; message: string }> => {
+    async (
+      teamId: string,
+      key: MaterialStockKey,
+      quantity = 1,
+      balanceType: 'team' | 'personal' = 'team',
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (buyInFlightRef.current) {
+        return { ok: false, message: 'Предыдущая покупка ещё подтверждается...' };
+      }
       const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === teamId);
       const item = SHOP_ITEMS.find((i) => i.key === key);
-      if (!p || !team || !item) return { ok: false, message: 'Товар не найден.' };
+      if (!p || !item) return { ok: false, message: 'Товар не найден.' };
 
-      const member = team.members.find((m) => m.id === p.id);
-      const spendablePoints = member ? Math.min(p.points, member.score) : p.points;
-      if (spendablePoints < item.price) {
-        return { ok: false, message: `Недостаточно баллов (нужно ${item.price}).` };
-      }
+      const qty = Math.max(1, Math.min(20, Math.round(Number(quantity) || 1)));
+      const totalUnits = item.packSize * qty;
+      const totalCost = item.price * qty;
 
-      const batch = writeBatch(db);
-      batch.update(doc(db, 'teams', teamId), {
-        materials: {
-          ...team.materials,
-          [key]: (team.materials[key] ?? 0) + item.packSize,
-        },
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'users', p.id), {
-        points: Math.max(0, p.points - item.price),
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'publicPlayers', p.id), {
-        points: Math.max(0, p.points - item.price),
-        updatedAt: serverTimestamp(),
-      });
-      if (member) {
-        batch.update(doc(db, 'teams', teamId, 'members', p.id), {
-          score: Math.max(0, member.score - item.price),
-          updatedAt: serverTimestamp(),
-        });
-      }
-      writeScoreLog(
-        batch,
-        teamId,
-        p.id,
-        p.name,
-        -item.price,
-        `Покупка: ${item.name} (+${item.packSize} шт.)`,
-        'shop',
-      );
+      buyInFlightRef.current = true;
+      const teamRef = doc(db, 'teams', teamId);
+      const memberRef = doc(db, 'teams', teamId, 'members', p.id);
+      const userRef = doc(db, 'users', p.id);
+      const pubRef = doc(db, 'publicPlayers', p.id);
+      const purchaseId = `pur-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const purchaseRef = doc(db, 'teams', teamId, 'purchases', purchaseId);
+      const logId = `log-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const logRef = doc(db, 'teams', teamId, 'scoreLogs', logId);
+
       try {
-        await batch.commit();
-        return { ok: true, message: `Куплено: ${item.name} (+${item.packSize} шт.)` };
+        await runTransaction(db, async (tx) => {
+          const [teamSnap, memberSnap, userSnap] = await Promise.all([
+            tx.get(teamRef),
+            tx.get(memberRef),
+            tx.get(userRef),
+          ]);
+          if (!teamSnap.exists()) {
+            throw new Error('Команда не найдена.');
+          }
+          if (!memberSnap.exists()) {
+            throw new Error('Вступите в команду, чтобы пополнять её склад.');
+          }
+          const tData = teamSnap.data() as Record<string, unknown>;
+          const mData = memberSnap.data() as Record<string, unknown>;
+          const uData = (userSnap.exists() ? userSnap.data() : {}) as Record<string, unknown>;
+
+          const currentMaterials = {
+            ...createInitialTeamMaterials(),
+            ...((tData.materials ?? {}) as Record<string, number>),
+          } as Record<MaterialStockKey, number>;
+
+          const useTeamBalance = balanceType === 'team';
+          if (useTeamBalance) {
+            if (String(tData.captainId || '') !== p.id) {
+              throw new Error('Расходовать общий баланс команды может только капитан.');
+            }
+            const serverTeamScore = Math.max(0, Number(tData.score ?? 0));
+            if (serverTeamScore < totalCost) {
+              throw new Error(`Недостаточно баллов на балансе команды (нужно ${totalCost}, есть ${serverTeamScore}).`);
+            }
+            tx.update(teamRef, {
+              score: serverTeamScore - totalCost,
+              materials: {
+                ...currentMaterials,
+                [key]: Math.max(0, Number(currentMaterials[key] ?? 0)) + totalUnits,
+              },
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const serverUserPoints = Math.max(0, Number(uData.points ?? 0));
+            const serverMemberScore = Math.max(0, Number(mData.score ?? 0));
+            if (serverUserPoints < totalCost) {
+              throw new Error(`Недостаточно личных баллов (нужно ${totalCost}, есть ${serverUserPoints}).`);
+            }
+            const nextPersonal = serverUserPoints - totalCost;
+            tx.update(teamRef, {
+              materials: {
+                ...currentMaterials,
+                [key]: Math.max(0, Number(currentMaterials[key] ?? 0)) + totalUnits,
+              },
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(userRef, {
+              points: nextPersonal,
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(pubRef, {
+              points: nextPersonal,
+              updatedAt: serverTimestamp(),
+            });
+            tx.update(memberRef, {
+              score: Math.max(0, serverMemberScore - totalCost),
+              updatedAt: serverTimestamp(),
+            });
+          }
+
+          tx.set(purchaseRef, {
+            id: purchaseId,
+            teamId,
+            buyerUid: p.id,
+            buyerName: sanitizeText(p.name, 24) || 'Игрок',
+            itemKey: key,
+            itemName: sanitizeText(item.name, 48) || key,
+            quantity: qty,
+            packSize: item.packSize,
+            totalUnits,
+            unitPrice: item.price,
+            totalCost,
+            balanceType: useTeamBalance ? 'team' : 'personal',
+            createdAt: serverTimestamp(),
+          });
+
+          tx.set(logRef, {
+            id: logId,
+            teamId,
+            playerId: p.id,
+            playerName: sanitizeText(p.name, 24) || 'Игрок',
+            delta: -totalCost,
+            reason: sanitizeText(`Магазин: ${item.name} (+${totalUnits} шт.)`, 120),
+            category: 'shop',
+            createdAt: serverTimestamp(),
+          });
+        });
+
+        return {
+          ok: true,
+          message: `Куплено: ${item.name} (+${totalUnits} шт. на склад команды)`,
+        };
       } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `teams/${teamId}`);
+        const msg = err instanceof Error ? err.message : 'Не удалось выполнить покупку.';
+        return { ok: false, message: msg };
+      } finally {
+        buyInFlightRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const claimMilestoneMaterialReward = useCallback(
+    async (teamId: string, milestoneId: HouseMilestone['id']): Promise<{ ok: boolean; message: string }> => {
+      const p = profileRef.current;
+      const reward = ACHIEVEMENT_MATERIAL_REWARDS[milestoneId];
+      if (!p || !reward) return { ok: false, message: 'Награда не найдена.' };
+
+      const localTeam = (cityRef.current?.teams ?? city.teams).find((t) => t.id === teamId);
+      if (!localTeam) return { ok: false, message: 'Команда не найдена.' };
+      const milestones = evaluateHouseMilestones(localTeam.blocks, localTeam.completedHouse);
+      const targetMilestone = milestones.find((m) => m.id === milestoneId);
+      if (!targetMilestone?.completed) {
+        return { ok: false, message: 'Сначала выполните это достижение на стройке.' };
+      }
+
+      const teamRef = doc(db, 'teams', teamId);
+      const logId = `log-ms-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const logRef = doc(db, 'teams', teamId, 'scoreLogs', logId);
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const teamSnap = await tx.get(teamRef);
+          if (!teamSnap.exists()) throw new Error('Команда не найдена.');
+          const tData = teamSnap.data() as Record<string, unknown>;
+          const claimed = Array.isArray(tData.claimedMilestones)
+            ? tData.claimedMilestones.map(String)
+            : [];
+          if (claimed.includes(milestoneId)) {
+            throw new Error('Награда за это достижение уже получена командой.');
+          }
+          const currentMaterials = {
+            ...createInitialTeamMaterials(),
+            ...((tData.materials ?? {}) as Record<string, number>),
+          } as Record<MaterialStockKey, number>;
+
+          const nextMaterials = { ...currentMaterials };
+          for (const [k, addQty] of Object.entries(reward.items) as [MaterialStockKey, number][]) {
+            nextMaterials[k] = Math.max(0, Number(nextMaterials[k] ?? 0)) + addQty;
+          }
+
+          tx.update(teamRef, {
+            materials: nextMaterials,
+            claimedMilestones: [...claimed, milestoneId],
+            updatedAt: serverTimestamp(),
+          });
+
+          tx.set(logRef, {
+            id: logId,
+            teamId,
+            playerId: p.id,
+            playerName: sanitizeText(p.name, 24) || 'Игрок',
+            delta: 0,
+            reason: sanitizeText(`Бонус материалов: ${reward.title}`, 120),
+            category: 'milestone',
+            createdAt: serverTimestamp(),
+          });
+        });
+
+        return { ok: true, message: `Получена награда: ${reward.title}! Материалы добавлены на склад.` };
+      } catch (err) {
+        return {
+          ok: false,
+          message: err instanceof Error ? err.message : 'Не удалось получить награду.',
+        };
       }
     },
     [city.teams],
@@ -3399,6 +3636,7 @@ export function useCitySync({
     deleteTeam,
     deleteMyAccountAndData,
     buyMaterialPack,
+    claimMilestoneMaterialReward,
     startBuildTimer,
     resolveBuildTimer,
     startCaptainElection,

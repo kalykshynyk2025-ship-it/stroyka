@@ -51,7 +51,6 @@ import {
   evaluateHouseMilestones,
   MATERIAL_3D_MAP,
   MATERIALS_3D,
-  SHOP_ITEMS,
 } from '../../shared/catalog.ts';
 import type {
   BlueprintDef,
@@ -61,6 +60,7 @@ import type {
   ConnectionState,
   CustomBlueprint,
   DynamiteMode,
+  HouseMilestone,
   MaterialId,
   MaterialStockKey,
   PlacedBlock3D,
@@ -86,6 +86,7 @@ import {
 import { BlueprintEditor3D } from './BlueprintEditor3D.tsx';
 import { BlueprintPreview3DModal } from './BlueprintPreview3DModal.tsx';
 import { PlayerAvatar } from './GameIcons.tsx';
+import { MaterialsShopModal } from './MaterialsShopModal.tsx';
 
 interface SlingshotArena3DProps {
   team: TeamData;
@@ -133,7 +134,16 @@ interface SlingshotArena3DProps {
   ) => Promise<boolean>;
   onResetProject: (teamId: string, nextBlueprintId?: string) => Promise<void>;
   onDeleteTeam: (teamId: string) => Promise<void>;
-  onBuyMaterial: (teamId: string, key: MaterialStockKey) => Promise<{ ok: boolean; message: string }>;
+  onBuyMaterial: (
+    teamId: string,
+    key: MaterialStockKey,
+    quantity: number,
+    balanceType: 'team' | 'personal',
+  ) => Promise<{ ok: boolean; message: string }>;
+  onClaimMilestoneReward?: (
+    teamId: string,
+    milestoneId: HouseMilestone['id'],
+  ) => Promise<{ ok: boolean; message: string }>;
   onSetBuildMode: (teamId: string, mode: BuildMode) => void;
   onSetBlueprint: (teamId: string, blueprintId: string) => Promise<void> | void;
   onSaveCustomBlueprint?: (
@@ -456,6 +466,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   onResetProject,
   onDeleteTeam,
   onBuyMaterial,
+  onClaimMilestoneReward,
   onSetBuildMode,
   onSetBlueprint,
   onSaveCustomBlueprint,
@@ -1061,18 +1072,28 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const ent = blockEntitiesRef.current.get(blockId);
     if (!world || !foundationBody || !ent || ent.lockedToFoundation) return;
 
+    const elDef = ELEMENT_MAP[ent.meta.shapeId] ?? ELEMENT_MAP.cube;
+    const elH = elDef.size[1] * (ent.meta.scale?.[1] ?? 1);
+    const minCenterY = 0.4 + elH / 2 + 0.008;
+    if (ent.body.position.y < minCenterY) {
+      ent.body.position.y = minCenterY;
+    }
+
     ent.body.velocity.set(0, 0, 0);
     ent.body.angularVelocity.set(0, 0, 0);
-    ent.body.linearDamping = 0.72;
-    ent.body.angularDamping = 0.88;
+    ent.body.linearDamping = 0.78;
+    ent.body.angularDamping = 0.92;
     const constraint = new CANNON.LockConstraint(ent.body, foundationBody, {
-      maxForce: 1e7,
+      maxForce: 5e5,
     });
     world.addConstraint(constraint);
     foundationConstraintsRef.current.set(blockId, constraint);
     ent.lockedToFoundation = true;
     ent.meta.isFoundation = true;
+    ent.meta.settled = true;
+    ent.meta.onPlot = true;
     ent.magnetEnabled = false;
+    ent.body.sleep();
     dirtySyncIdsRef.current.add(blockId);
   };
 
@@ -1083,10 +1104,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const entB = blockEntitiesRef.current.get(idB);
     if (!entA || !entB) return false;
 
-    entA.body.wakeUp();
-    entB.body.wakeUp();
+    entA.body.velocity.set(0, 0, 0);
+    entA.body.angularVelocity.set(0, 0, 0);
+    entA.body.linearDamping = 0.75;
+    entA.body.angularDamping = 0.9;
+
     const constraint = new CANNON.LockConstraint(entA.body, entB.body, {
-      maxForce: 2e5,
+      maxForce: 4e4,
     });
     world.addConstraint(constraint);
     lockConstraintsRef.current.push({ idA, idB, constraint });
@@ -1098,6 +1122,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     entA.meta.magnetLinks = Array.from(lockLinksRef.current.get(idA)!);
     entB.meta.magnetLinks = Array.from(lockLinksRef.current.get(idB)!);
+
+    if (entB.meta.settled || entB.body.sleepState === CANNON.Body.SLEEPING) {
+      entB.body.velocity.set(0, 0, 0);
+      entB.body.angularVelocity.set(0, 0, 0);
+      entA.meta.settled = true;
+      entA.body.sleep();
+      entB.body.sleep();
+    }
 
     if (markDirty) {
       dirtySyncIdsRef.current.add(idA);
@@ -1162,6 +1194,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     } else if (block.settled) {
       body.velocity.set(0, 0, 0);
       body.angularVelocity.set(0, 0, 0);
+      body.linearDamping = 0.78;
+      body.angularDamping = 0.92;
+      body.sleep();
     }
 
     blockEntitiesRef.current.set(block.id, {
@@ -1399,20 +1434,27 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 ent.body.position.y - b.position[1],
                 ent.body.position.z - b.position[2],
               );
-              // Smoothly reconcile flying remote blocks; snap cleanly once settled or diverged
-              if (b.settled || dist > 1.1 || nowMs - ent.spawnedAtMs > 2200) {
-                ent.body.position.set(...b.position);
-                ent.body.quaternion.set(...b.quaternion);
-              } else {
-                ent.body.position.x += (b.position[0] - ent.body.position.x) * 0.4;
-                ent.body.position.y += (b.position[1] - ent.body.position.y) * 0.4;
-                ent.body.position.z += (b.position[2] - ent.body.position.z) * 0.4;
-                ent.body.quaternion.set(...b.quaternion);
+              // Ignore sub-1.8cm echo differences on already-settled stationary blocks to prevent jitter/wakeups
+              const alreadySettledSameSpot = b.settled && ent.meta.settled && dist < 0.018;
+              if (!alreadySettledSameSpot) {
+                if (b.settled || dist > 1.1 || nowMs - ent.spawnedAtMs > 2200) {
+                  ent.body.position.set(...b.position);
+                  ent.body.quaternion.set(...b.quaternion);
+                } else {
+                  ent.body.position.x += (b.position[0] - ent.body.position.x) * 0.4;
+                  ent.body.position.y += (b.position[1] - ent.body.position.y) * 0.4;
+                  ent.body.position.z += (b.position[2] - ent.body.position.z) * 0.4;
+                  ent.body.quaternion.set(...b.quaternion);
+                }
               }
               if (b.settled) {
                 ent.body.velocity.set(0, 0, 0);
                 ent.body.angularVelocity.set(0, 0, 0);
+                ent.body.linearDamping = 0.78;
+                ent.body.angularDamping = 0.92;
+                ent.body.sleep();
               } else if (Array.isArray(b.velocity)) {
+                ent.body.wakeUp();
                 ent.body.velocity.set(b.velocity[0], b.velocity[1], b.velocity[2]);
               }
               ent.meta.settled = b.settled;
@@ -1818,6 +1860,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       gravity: new CANNON.Vec3(0, GRAVITY_Y, 0),
       allowSleep: true,
     });
+    const solver = new CANNON.GSSolver();
+    solver.iterations = 18;
+    solver.tolerance = 0.0005;
+    world.solver = solver;
+    world.defaultContactMaterial.contactEquationStiffness = 1e6;
+    world.defaultContactMaterial.contactEquationRelaxation = 4;
     world.broadphase = new CANNON.SAPBroadphase(world);
     worldRef.current = world;
 
@@ -1838,16 +1886,20 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       const def = MATERIAL_3D_MAP[mId];
       world.addContactMaterial(
         new CANNON.ContactMaterial(cMat, groundPhysMat, {
-          friction: Math.max(0.75, def.friction),
-          restitution: def.restitution * 0.6,
+          friction: Math.max(0.8, def.friction),
+          restitution: Math.min(0.08, def.restitution * 0.3),
+          contactEquationStiffness: 1e6,
+          contactEquationRelaxation: 4,
         }),
       );
       for (const [mId2, cMat2] of Object.entries(cMats) as [MaterialId, CANNON.Material][]) {
         const def2 = MATERIAL_3D_MAP[mId2];
         world.addContactMaterial(
           new CANNON.ContactMaterial(cMat, cMat2, {
-            friction: (def.friction + def2.friction) / 2,
-            restitution: Math.min(0.35, (def.restitution + def2.restitution) / 2),
+            friction: Math.max(0.45, (def.friction + def2.friction) / 2),
+            restitution: Math.min(0.12, ((def.restitution + def2.restitution) / 2) * 0.45),
+            contactEquationStiffness: 1e6,
+            contactEquationRelaxation: 4,
           }),
         );
       }
@@ -2405,18 +2457,24 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             const targetQ = new THREE.Quaternion().setFromEuler(
               new THREE.Euler(0, THREE.MathUtils.degToRad(bestSlot.yawDeg), 0),
             );
-            if (bestSlotDist <= 0.34 && speed < 8.5) {
+            if (bestSlotDist <= 0.34 && speed < 7.5) {
               entA.body.position.set(...bestSlot.position);
               entA.body.quaternion.set(targetQ.x, targetQ.y, targetQ.z, targetQ.w);
-              entA.body.velocity.scale(0.12, entA.body.velocity);
+              entA.body.velocity.set(0, 0, 0);
               entA.body.angularVelocity.set(0, 0, 0);
+              entA.body.linearDamping = 0.78;
+              entA.body.angularDamping = 0.92;
               entA.meta.blueprintSlotId = bestSlot.id;
               entA.meta.accuracyBonus = bestSlot.points;
+              entA.meta.settled = true;
+              entA.meta.onPlot = true;
               entA.magnetEnabled = false;
               claimedBpSlots.add(bestSlot.id);
               dirtySyncIdsRef.current.add(idA);
               if (bestSlot.isFoundation) {
                 lockToFoundation(idA);
+              } else {
+                entA.body.sleep();
               }
               if (!entA.blueprintSoundPlayed) {
                 entA.blueprintSoundPlayed = true;
@@ -2429,8 +2487,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 bestSlot.position[2] - bz,
               );
               _magForce.normalize();
-              const pull = (16 + 38 * strengthNorm) * entA.body.mass;
-              _cannonForceVec.set(_magForce.x * pull, _magForce.y * pull, _magForce.z * pull);
+              const pull = Math.min(34, 14 + 26 * strengthNorm) * entA.body.mass;
+              _cannonForceVec.set(
+                _magForce.x * pull - entA.body.velocity.x * 2.2 * entA.body.mass,
+                _magForce.y * pull - entA.body.velocity.y * 1.8 * entA.body.mass,
+                _magForce.z * pull - entA.body.velocity.z * 2.2 * entA.body.mass,
+              );
               entA.body.applyForce(_cannonForceVec, entA.body.position);
             }
           }
@@ -2480,7 +2542,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           );
           const relSpeed = _magRelVel.length();
 
-          if (target.distance <= snapDist && relSpeed < 9.5) {
+          if (target.distance <= snapDist && relSpeed < 7.5) {
             entA.body.position.set(
               target.targetCenterPos.x,
               target.targetCenterPos.y,
@@ -2492,11 +2554,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               target.targetQuat.z,
               target.targetQuat.w,
             );
-            entA.body.velocity.set(
-              partnerEnt.body.velocity.x * 0.25,
-              partnerEnt.body.velocity.y * 0.25,
-              partnerEnt.body.velocity.z * 0.25,
-            );
+            entA.body.velocity.set(0, 0, 0);
             entA.body.angularVelocity.set(0, 0, 0);
 
             if (linkTwoBlocks(idA, target.partnerId, true)) {
@@ -2514,11 +2572,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             );
             _magForce.normalize();
 
-            const pullAccel = (14 + 42 * strengthNorm) * prox * entA.body.mass;
+            const pullAccel = Math.min(34, 12 + 28 * strengthNorm) * prox * entA.body.mass;
             _cannonForceVec.set(
-              _magForce.x * pullAccel - _magRelVel.x * 2.4 * entA.body.mass * strengthNorm,
-              _magForce.y * pullAccel - _magRelVel.y * 1.8 * entA.body.mass * strengthNorm,
-              _magForce.z * pullAccel - _magRelVel.z * 2.4 * entA.body.mass * strengthNorm,
+              _magForce.x * pullAccel - _magRelVel.x * 2.8 * entA.body.mass * Math.max(0.3, strengthNorm),
+              _magForce.y * pullAccel - _magRelVel.y * 2.2 * entA.body.mass * Math.max(0.3, strengthNorm),
+              _magForce.z * pullAccel - _magRelVel.z * 2.8 * entA.body.mass * Math.max(0.3, strengthNorm),
             );
             entA.body.applyForce(_cannonForceVec, entA.body.position);
 
@@ -2530,7 +2588,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             );
             _magQuat.slerp(target.targetQuat, Math.min(0.42, dt * (5 + 9 * strengthNorm) * prox));
             entA.body.quaternion.set(_magQuat.x, _magQuat.y, _magQuat.z, _magQuat.w);
-            entA.body.angularVelocity.scale(0.55, entA.body.angularVelocity);
+            entA.body.angularVelocity.scale(0.45, entA.body.angularVelocity);
           }
         }
       }
@@ -2559,8 +2617,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         const bz = ent.body.position.z;
         const inPlot = Math.abs(bx) <= 4.7 && Math.abs(bz) <= 3.7 && by >= 0.32;
         const speed = ent.body.velocity.length();
+        const angSpeed = ent.body.angularVelocity.length();
         const wasSettled = ent.meta.settled;
-        const nowSettled = speed < 0.25;
+        if (inPlot && nowMs - ent.spawnedAtMs > 650 && speed < 0.18 && angSpeed < 0.22 && ent.body.sleepState !== CANNON.Body.SLEEPING) {
+          ent.body.velocity.scale(0.65, ent.body.velocity);
+          ent.body.angularVelocity.scale(0.5, ent.body.angularVelocity);
+          if (speed < 0.06 && angSpeed < 0.08) {
+            ent.body.velocity.set(0, 0, 0);
+            ent.body.angularVelocity.set(0, 0, 0);
+            ent.body.linearDamping = 0.72;
+            ent.body.angularDamping = 0.88;
+            ent.body.sleep();
+          }
+        }
+        const nowSettled =
+          ent.body.sleepState === CANNON.Body.SLEEPING || (speed < 0.14 && angSpeed < 0.18);
         ent.meta.position = [bx, by, bz];
         ent.meta.quaternion = [
           ent.body.quaternion.x,
@@ -2594,12 +2665,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
 
       syncCounter += 1;
-      // Periodic 5-second checkpoint ensures all on-plot/settled blocks stay flushed even after collisions
+      // Periodic 5-second checkpoint only flushes unsettled or locally modified blocks
       if (syncCounter % 300 === 0 && !cfg.isSpectating) {
         for (const [id, ent] of blockEntitiesRef.current.entries()) {
           if (
-            ent.meta.ownerId === cfg.player.id ||
-            localModifiedIdsRef.current.has(id)
+            (!ent.meta.settled || localModifiedIdsRef.current.has(id)) &&
+            (ent.meta.ownerId === cfg.player.id || localModifiedIdsRef.current.has(id))
           ) {
             dirtySyncIdsRef.current.add(id);
           }
@@ -5048,58 +5119,27 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
       {/* SHOP MODAL */}
       {shopOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
-          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-2xl w-full shadow-2xl overflow-hidden">
-            <div className="bg-[#7548E8] px-5 py-4 flex items-center justify-between text-white">
-              <div>
-                <h3 className="font-display font-black text-lg">Магазин стройматериалов и динамита</h3>
-                <p className="text-xs text-white/85">
-                  Ваши баллы: {myMember ? myMember.score : player.points} очк.
-                </p>
-              </div>
-              <button onClick={() => setShopOpen(false)} className="p-1.5 rounded-xl bg-white/20 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[70vh] overflow-y-auto thin-scroll">
-              {SHOP_ITEMS.map((item) => {
-                const currentQty = team.materials[item.key] ?? 0;
-                const myPts = myMember ? myMember.score : player.points;
-                const canAfford = myPts >= item.price;
-                return (
-                  <div
-                    key={item.key}
-                    className={`rounded-2xl p-3.5 border-2 flex items-center justify-between gap-3 ${
-                      item.isDynamite ? 'bg-rose-50 border-rose-200' : 'bg-white/90 border-white'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-display font-black text-sm text-[#2E1065] flex items-center gap-1.5">
-                        {item.isDynamite && <Bomb className="w-4 h-4 text-[#D95B4D]" />}
-                        <span>{item.name}</span>
-                        <span className="text-[11px] font-mono text-[#7548E8]">
-                          ({currentQty})
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-slate-600 mt-0.5 line-clamp-2">{item.description}</p>
-                    </div>
-                    <button
-                      onClick={async () => {
-                        const res = await onBuyMaterial(team.id, item.key);
-                        showToast(res.message);
-                        if (res.ok) soundEngine.playScoreBonus();
-                      }}
-                      disabled={!canAfford}
-                      className="min-h-[38px] px-3 py-2 rounded-xl bg-[#B7F542] disabled:bg-slate-200 text-[#7548E8] disabled:text-slate-500 font-display font-black text-xs shrink-0 shadow-[0_3px_0_#7EB81B] disabled:shadow-none cursor-pointer"
-                    >
-                      +{item.packSize} · {item.price} б.
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
+        <MaterialsShopModal
+          team={team}
+          player={player}
+          onBuyMaterial={async (tId, key, qty, balType) => {
+            const res = await onBuyMaterial(tId, key, qty, balType);
+            if (res.ok) soundEngine.playScoreBonus();
+            showToast(res.message);
+            return res;
+          }}
+          onClaimMilestoneReward={
+            onClaimMilestoneReward
+              ? async (tId, mId) => {
+                  const res = await onClaimMilestoneReward(tId, mId);
+                  if (res.ok) soundEngine.playScoreBonus();
+                  showToast(res.message);
+                  return res;
+                }
+              : undefined
+          }
+          onClose={() => setShopOpen(false)}
+        />
       )}
 
       {/* TIMER SETUP MODAL (Captain) */}

@@ -7,6 +7,7 @@ import type {
   PlacedBlock3D,
   PlotSide,
   ShapeId,
+  ShopCategoryId,
   SlingshotSlot,
 } from './types.ts';
 
@@ -372,9 +373,42 @@ export const DYNAMITE_DEF = {
   shopPrice: 35,
 };
 
+export const SHOP_CATEGORIES: { id: ShopCategoryId; label: string }[] = [
+  { id: 'bricks', label: 'Кирпичи и блоки' },
+  { id: 'wood', label: 'Деревянные балки и брёвна' },
+  { id: 'metal', label: 'Металлические элементы' },
+  { id: 'glass', label: 'Стекло и окна' },
+  { id: 'doors_roofs', label: 'Двери и крыши' },
+  { id: 'decor', label: 'Декоративные элементы' },
+  { id: 'dynamite', label: 'Динамит' },
+];
+
+const SHAPE_CATEGORY_MAP: Record<ShapeId, ShopCategoryId> = {
+  brick_block: 'bricks',
+  cube: 'bricks',
+  rectangle: 'bricks',
+  wall: 'bricks',
+  wood_beam: 'wood',
+  round_log: 'wood',
+  slab: 'wood',
+  stairs: 'wood',
+  metal_sheet: 'metal',
+  glass_panel: 'glass',
+  window: 'glass',
+  door: 'doors_roofs',
+  roof: 'doors_roofs',
+  cone: 'doors_roofs',
+  cylinder: 'decor',
+  triangle: 'decor',
+  balcony: 'decor',
+  chimney: 'decor',
+};
+
 export interface ShopItemDef {
   key: MaterialStockKey;
   name: string;
+  category: ShopCategoryId;
+  defaultMaterial: MaterialId;
   packSize: number;
   price: number;
   description: string;
@@ -382,22 +416,52 @@ export interface ShopItemDef {
 }
 
 export const SHOP_ITEMS: ShopItemDef[] = [
+  ...BUILDING_ELEMENTS.map((el) => ({
+    key: el.id as MaterialStockKey,
+    name: el.name,
+    category: SHAPE_CATEGORY_MAP[el.id],
+    defaultMaterial: el.defaultMaterial,
+    packSize: el.shopPackSize,
+    price: el.shopPrice,
+    description: el.description,
+  })),
   {
     key: 'dynamite',
     name: DYNAMITE_DEF.name,
+    category: 'dynamite',
+    defaultMaterial: 'brick',
     packSize: DYNAMITE_DEF.shopPackSize,
     price: DYNAMITE_DEF.shopPrice,
     description: DYNAMITE_DEF.description,
     isDynamite: true,
   },
-  ...BUILDING_ELEMENTS.map((el) => ({
-    key: el.id as MaterialStockKey,
-    name: el.name,
-    packSize: el.shopPackSize,
-    price: el.shopPrice,
-    description: el.description,
-  })),
 ];
+
+export const ACHIEVEMENT_MATERIAL_REWARDS: Record<
+  HouseMilestone['id'],
+  { title: string; items: Partial<Record<MaterialStockKey, number>> }
+> = {
+  first_floor: {
+    title: 'Набор первого этажа',
+    items: { brick_block: 4, wood_beam: 2 },
+  },
+  windows: {
+    title: 'Набор остекления',
+    items: { window: 2, glass_panel: 2 },
+  },
+  second_floor: {
+    title: 'Набор второго этажа',
+    items: { slab: 2, wall: 3, stairs: 1 },
+  },
+  roof: {
+    title: 'Кровельный набор',
+    items: { roof: 2, chimney: 2 },
+  },
+  completed: {
+    title: 'Премия архитекторов',
+    items: { metal_sheet: 2, balcony: 2, dynamite: 2 },
+  },
+};
 
 export function createInitialTeamMaterials(): Record<MaterialStockKey, number> {
   const map = {} as Record<MaterialStockKey, number>;

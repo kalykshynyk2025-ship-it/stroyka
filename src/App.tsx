@@ -111,7 +111,10 @@ export default function App() {
         return;
       }
       const openTeam = citySync.city.teams.find(
-        (t) => t.openJoin && t.slingshotSlots.some((s) => !s.playerId),
+        (t) =>
+          t.members.length > 0 &&
+          t.openJoin &&
+          t.slingshotSlots.some((s) => !s.playerId),
       );
       if (openTeam) {
         const joinNote = await citySync.requestJoinTeam(openTeam.id);
@@ -250,6 +253,7 @@ export default function App() {
           setScreen('teams');
         }}
         onBuyMaterial={citySync.buyMaterialPack}
+        onClaimMilestoneReward={citySync.claimMilestoneMaterialReward}
         onSetBuildMode={citySync.setBuildMode}
         onSetBlueprint={citySync.setBlueprintId}
         onSaveCustomBlueprint={citySync.saveCustomBlueprint}
@@ -323,6 +327,8 @@ export default function App() {
           await citySync.deleteTeam(teamId);
           if (activeArenaTeamId === teamId) setActiveArenaTeamId(null);
         }}
+        onBuyMaterial={citySync.buyMaterialPack}
+        onClaimMilestoneReward={citySync.claimMilestoneMaterialReward}
         onEnterArena={(teamId) => {
           setActiveArenaTeamId(teamId);
           setScreen('arena');
@@ -367,6 +373,8 @@ export default function App() {
           setScreen('teams');
         }}
         onOpenCityMap={() => setScreen('city')}
+        onBuyMaterial={citySync.buyMaterialPack}
+        onClaimMilestoneReward={citySync.claimMilestoneMaterialReward}
         authEmailHint={citySync.authUser?.email ?? ''}
         authNameHint={citySync.authUser?.displayName ?? ''}
       />

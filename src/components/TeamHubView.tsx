@@ -12,7 +12,9 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Search,
   Shield,
+  ShoppingBag,
   ThumbsUp,
   Trash2,
   UserMinus,
@@ -35,6 +37,8 @@ import type {
   BuildMode,
   CityState,
   CustomBlueprint,
+  HouseMilestone,
+  MaterialStockKey,
   PlayerProfile,
   PublicPlayer,
   SlingshotSlot,
@@ -43,6 +47,7 @@ import type {
 import { BlueprintEditor3D } from './BlueprintEditor3D.tsx';
 import { BlueprintPreview3DModal } from './BlueprintPreview3DModal.tsx';
 import { PlayerAvatar } from './GameIcons.tsx';
+import { MaterialsShopModal } from './MaterialsShopModal.tsx';
 
 interface TeamHubViewProps {
   initialTab: 'teams' | 'create' | 'manage' | 'leaderboard';
@@ -85,6 +90,16 @@ interface TeamHubViewProps {
   onSendChat?: (channel: 'city' | 'team', text: string, teamId?: string) => Promise<void>;
   onResetProject: (teamId: string, nextBlueprintId?: string) => Promise<void>;
   onDeleteTeam: (teamId: string) => Promise<void>;
+  onBuyMaterial: (
+    teamId: string,
+    key: MaterialStockKey,
+    quantity: number,
+    balanceType: 'team' | 'personal',
+  ) => Promise<{ ok: boolean; message: string }>;
+  onClaimMilestoneReward?: (
+    teamId: string,
+    milestoneId: HouseMilestone['id'],
+  ) => Promise<{ ok: boolean; message: string }>;
   onEnterArena: (teamId: string) => void;
   onOpenCityMap: () => void;
   onBackToMenu: () => void;
@@ -112,6 +127,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   onSendChat,
   onResetProject,
   onDeleteTeam,
+  onBuyMaterial,
+  onClaimMilestoneReward,
   onEnterArena,
   onOpenCityMap,
   onBackToMenu,
@@ -119,6 +136,9 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [tab, setTab] = useState<'teams' | 'create' | 'manage' | 'leaderboard'>(
     initialTab === 'manage' && !myTeam ? 'teams' : initialTab,
   );
+  const [teamSearch, setTeamSearch] = useState('');
+  const [teamFilter, setTeamFilter] = useState<'all' | 'open' | 'spots'>('all');
+  const [shopOpen, setShopOpen] = useState(false);
   const [teamName, setTeamName] = useState('СтройОтряд');
   const [emblem, setEmblem] = useState('home');
   const [color, setColor] = useState(PLAYER_COLORS[0]);
@@ -146,7 +166,32 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     ? getBlueprintSlotProgress(myTeam.blueprintId, myTeam.blocks, myTeam.customBlueprints)
     : null;
 
-  const sortedTeams = [...city.teams].sort((a, b) => b.score - a.score);
+  // Deduplicate teams strictly by ID and filter out empty 0-member ghosts
+  const activeTeams = React.useMemo(() => {
+    const map = new Map<string, TeamData>();
+    for (const t of city.teams) {
+      if (t.members.length === 0 && t.captainId !== player.id) continue;
+      if (!map.has(t.id)) map.set(t.id, t);
+    }
+    return Array.from(map.values());
+  }, [city.teams, player.id]);
+
+  const filteredTeams = React.useMemo(() => {
+    const q = teamSearch.trim().toLowerCase();
+    return activeTeams.filter((t) => {
+      if (teamFilter === 'open' && !t.openJoin) return false;
+      if (teamFilter === 'spots' && t.members.length >= t.slingshotSlots.length) return false;
+      if (!q) return true;
+      const capName = (
+        t.creatorName ||
+        t.members.find((m) => m.id === t.captainId || m.role === 'captain')?.name ||
+        ''
+      ).toLowerCase();
+      return t.name.toLowerCase().includes(q) || capName.includes(q);
+    });
+  }, [activeTeams, teamSearch, teamFilter]);
+
+  const sortedTeams = [...activeTeams].sort((a, b) => b.score - a.score);
 
   const showNotice = (msg: string) => {
     setErrorMsg('');
@@ -215,7 +260,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           </h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            onClick={() => setShopOpen(true)}
+            className="px-4 py-2.5 rounded-2xl bg-[#FFB83D] border-2 border-white text-[#3B1805] font-display font-black text-sm flex items-center gap-2 shadow-[0_4px_0_#C97C10] cursor-pointer"
+          >
+            <ShoppingBag className="w-4 h-4" />
+            <span>Магазин</span>
+          </button>
+
           <button
             onClick={onOpenCityMap}
             className="px-4 py-2.5 rounded-2xl bg-[#48C9D8] border-2 border-white text-[#161038] font-display font-extrabold text-sm flex items-center gap-2 shadow-[0_4px_0_#208C9B] cursor-pointer"
@@ -254,7 +307,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               tab === 'teams' ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-white/15 text-white'
             }`}
           >
-            Выбор команды ({city.teams.length})
+            Выбор команды ({activeTeams.length})
           </button>
           <button
             onClick={() => setTab('create')}
@@ -288,7 +341,40 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           {/* 1. TEAMS BROWSER */}
           {tab === 'teams' && (
             <>
-              {city.teams.length === 0 ? (
+              <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="relative flex-1 min-w-[230px]">
+                  <Search className="w-4 h-4 text-[#7548E8] absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={teamSearch}
+                    onChange={(e) => setTeamSearch(e.target.value)}
+                    placeholder="Поиск команды по названию или создателю..."
+                    className="w-full pl-10 pr-4 py-2.5 rounded-2xl bg-white border-2 border-[#7548E8]/20 text-sm font-bold text-[#2E1065] placeholder:text-slate-400 focus:outline-none focus:border-[#7548E8]"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { id: 'all', label: `Все (${activeTeams.length})` },
+                    { id: 'open', label: 'Открыт набор' },
+                    { id: 'spots', label: 'Есть места' },
+                  ].map((f) => (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => setTeamFilter(f.id as 'all' | 'open' | 'spots')}
+                      className={`px-3 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                        teamFilter === f.id
+                          ? 'bg-[#7548E8] text-white'
+                          : 'bg-white text-[#2E1065] border border-[#7548E8]/15'
+                      }`}
+                    >
+                      {f.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {activeTeams.length === 0 ? (
                 <div className="text-center py-12 space-y-4">
                   <p className="font-display font-bold text-base text-[#2E1065]">
                     Активных команд пока нет. Создайте первую команду и начните стройку!
@@ -300,20 +386,52 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     Создать команду
                   </button>
                 </div>
+              ) : filteredTeams.length === 0 ? (
+                <div className="text-center py-12 space-y-3 bg-white/75 rounded-2xl">
+                  <p className="font-display font-bold text-sm text-[#2E1065]">
+                    По вашему запросу команд не найдено.
+                  </p>
+                  <button
+                    onClick={() => {
+                      setTeamSearch('');
+                      setTeamFilter('all');
+                    }}
+                    className="px-4 py-2 rounded-xl bg-[#7548E8] text-white font-display font-bold text-xs cursor-pointer"
+                  >
+                    Сбросить фильтры
+                  </button>
+                </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-                  {city.teams.map((t) => {
+                  {filteredTeams.map((t) => {
                     const isMine = myTeam?.id === t.id;
                     const requested = t.joinRequests.some((r) => r.playerId === player.id);
                     const captainMember = t.members.find(
                       (m) => m.id === t.captainId || m.role === 'captain',
                     );
+                    const creatorLabel = t.creatorName || captainMember?.name || 'Строитель';
+                    const isFull = t.members.length >= t.slingshotSlots.length;
+                    const statusBadge = isFull
+                      ? { label: 'Набор закрыт (мест нет)', cls: 'bg-slate-200 text-slate-600' }
+                      : t.openJoin
+                        ? { label: 'Открыт набор', cls: 'bg-emerald-100 text-emerald-800' }
+                        : { label: 'Набор по заявке', cls: 'bg-amber-100 text-amber-800' };
+                    const createdLabel =
+                      t.createdAt > 0
+                        ? new Date(t.createdAt).toLocaleString('ru-RU', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            year: 'numeric',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : 'Только что';
                     const bpDef = getBlueprintById(t.blueprintId, t.customBlueprints);
                     return (
                       <div
                         key={t.id}
                         className={`rounded-2xl border-2 p-4 flex flex-col justify-between gap-4 ${
-                          isMine ? 'bg-white border-[#7548E8]' : 'bg-white/80 border-white'
+                          isMine ? 'bg-white border-[#7548E8]' : 'bg-white/85 border-white'
                         }`}
                       >
                         <div>
@@ -327,8 +445,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                                 {t.name}
                               </h3>
                             </div>
-                            <span className="font-mono text-xs font-extrabold text-[#7548E8] tabular-nums">
-                              Ур. {t.level}
+                            <span className={`px-2 py-0.5 rounded-lg text-[10px] font-extrabold shrink-0 ${statusBadge.cls}`}>
+                              {statusBadge.label}
                             </span>
                           </div>
 
@@ -336,14 +454,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             <div className="flex items-center gap-1.5 font-bold text-[#2E1065]">
                               <Crown className="w-3.5 h-3.5 text-[#FFB83D] shrink-0" />
                               <span className="truncate">
-                                Капитан: {captainMember?.name ?? 'Назначается'}
+                                Создатель: {creatorLabel}
                               </span>
                             </div>
                             <div>
-                              Чертёж: <span className="font-bold text-[#7548E8]">{bpDef.name}</span>
+                              Дата создания: <span className="font-semibold text-[#2E1065]">{createdLabel}</span>
                             </div>
                             <div>
-                              Рогаток занято: {t.members.length}/{t.slingshotSlots.length} · В сети:{' '}
+                              Участники: <span className="font-bold text-[#2E1065]">{t.members.length}/{t.slingshotSlots.length}</span> · В сети:{' '}
                               {
                                 t.members.filter((m) => {
                                   const pr = t.presence?.find((p) => p.uid === m.id);
@@ -353,15 +471,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               · Участок #{t.plotIndex + 1}
                             </div>
                             <div>
-                              Блоков: {t.blocks.filter((b) => b.onPlot).length} · Очков: {t.score}
+                              Чертёж: <span className="font-bold text-[#7548E8]">{bpDef.name}</span> · Ур. {t.level}
                             </div>
                             <div>
-                              Режим: {t.buildMode === 'turn_based' ? 'По очереди' : 'Свободный'} ·{' '}
-                              {t.openJoin ? 'Открытая' : 'По заявке'}
-                            </div>
-                            <div className="text-[10px] font-mono text-slate-400 truncate">
-                              ID команды: {t.id}
-                              {t.projectId ? ` · Проект: ${t.projectId}` : ''}
+                              Блоков: {t.blocks.filter((b) => b.onPlot).length} · Баланс команды: {t.score} очк.
                             </div>
                           </div>
                         </div>
@@ -1236,6 +1349,16 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
           onActivateBlueprint={onSetBlueprint}
           onSendChat={onSendChat ?? (async () => {})}
           onClose={() => setEditorInitialBlueprint(undefined)}
+        />
+      )}
+
+      {shopOpen && (
+        <MaterialsShopModal
+          team={myTeam}
+          player={player}
+          onBuyMaterial={onBuyMaterial}
+          onClaimMilestoneReward={onClaimMilestoneReward}
+          onClose={() => setShopOpen(false)}
         />
       )}
     </div>
