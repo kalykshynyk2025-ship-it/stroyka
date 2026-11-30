@@ -10,59 +10,75 @@ export interface SocketDef {
 
 const socketCache = new Map<ShapeId, SocketDef[]>();
 
-export function getElementSockets(shapeId: ShapeId): SocketDef[] {
-  const cached = socketCache.get(shapeId);
-  if (cached) return cached;
+export function getElementSockets(
+  shapeId: ShapeId,
+  scale?: [number, number, number],
+): SocketDef[] {
+  const hasCustomScale =
+    scale && (Math.abs(scale[0] - 1) > 0.01 || Math.abs(scale[1] - 1) > 0.01 || Math.abs(scale[2] - 1) > 0.01);
 
-  const def = ELEMENT_MAP[shapeId];
-  const [w, h, d] = def.size;
-  const hx = w / 2;
-  const hy = h / 2;
-  const hz = d / 2;
+  let base = socketCache.get(shapeId);
+  if (!base) {
+    const def = ELEMENT_MAP[shapeId];
+    const [w, h, d] = def.size;
+    const hx = w / 2;
+    const hy = h / 2;
+    const hz = d / 2;
 
-  const sockets: SocketDef[] = [
-    // Primary 6 faces & ends
-    { offset: new THREE.Vector3(0, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'face' },
-    { offset: new THREE.Vector3(0, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'face' },
-    { offset: new THREE.Vector3(hx, 0, 0), normal: new THREE.Vector3(1, 0, 0), kind: 'end' },
-    { offset: new THREE.Vector3(-hx, 0, 0), normal: new THREE.Vector3(-1, 0, 0), kind: 'end' },
-    { offset: new THREE.Vector3(0, 0, hz), normal: new THREE.Vector3(0, 0, 1), kind: 'face' },
-    { offset: new THREE.Vector3(0, 0, -hz), normal: new THREE.Vector3(0, 0, -1), kind: 'face' },
-  ];
+    base = [
+      // Primary 6 faces & ends
+      { offset: new THREE.Vector3(0, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'face' },
+      { offset: new THREE.Vector3(0, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'face' },
+      { offset: new THREE.Vector3(hx, 0, 0), normal: new THREE.Vector3(1, 0, 0), kind: 'end' },
+      { offset: new THREE.Vector3(-hx, 0, 0), normal: new THREE.Vector3(-1, 0, 0), kind: 'end' },
+      { offset: new THREE.Vector3(0, 0, hz), normal: new THREE.Vector3(0, 0, 1), kind: 'face' },
+      { offset: new THREE.Vector3(0, 0, -hz), normal: new THREE.Vector3(0, 0, -1), kind: 'face' },
+    ];
 
-  // Wide beams, slabs, metal sheets: extra mounts near left/right thirds for spanning pillars & walls
-  if (w >= 1.1) {
-    const mx = w * 0.32;
-    sockets.push(
-      { offset: new THREE.Vector3(-mx, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(mx, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(-mx, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(mx, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
-    );
+    // Wide beams, slabs, metal sheets: extra mounts near left/right thirds for spanning pillars & walls
+    if (w >= 1.1) {
+      const mx = w * 0.32;
+      base.push(
+        { offset: new THREE.Vector3(-mx, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(mx, hy, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(-mx, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(mx, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
+      );
+    }
+
+    // Tall walls & pillars: upper/lower side mounts for beams, windows, doors & balconies
+    if (h >= 0.85) {
+      const my = h * 0.28;
+      base.push(
+        { offset: new THREE.Vector3(hx, my, 0), normal: new THREE.Vector3(1, 0, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(-hx, my, 0), normal: new THREE.Vector3(-1, 0, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(0, my, hz), normal: new THREE.Vector3(0, 0, 1), kind: 'mount' },
+        { offset: new THREE.Vector3(0, my, -hz), normal: new THREE.Vector3(0, 0, -1), kind: 'mount' },
+      );
+    }
+
+    // Roof eaves mounts for connecting cleanly onto top of walls/slabs
+    if (shapeId === 'roof') {
+      base.push(
+        { offset: new THREE.Vector3(-w * 0.28, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(w * 0.28, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
+        { offset: new THREE.Vector3(w * 0.16, hy * 0.72, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
+      );
+    }
+
+    socketCache.set(shapeId, base);
   }
 
-  // Tall walls & pillars: upper/lower side mounts for beams, windows, doors & balconies
-  if (h >= 0.85) {
-    const my = h * 0.28;
-    sockets.push(
-      { offset: new THREE.Vector3(hx, my, 0), normal: new THREE.Vector3(1, 0, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(-hx, my, 0), normal: new THREE.Vector3(-1, 0, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(0, my, hz), normal: new THREE.Vector3(0, 0, 1), kind: 'mount' },
-      { offset: new THREE.Vector3(0, my, -hz), normal: new THREE.Vector3(0, 0, -1), kind: 'mount' },
-    );
-  }
-
-  // Roof eaves mounts for connecting cleanly onto top of walls/slabs
-  if (shapeId === 'roof') {
-    sockets.push(
-      { offset: new THREE.Vector3(-w * 0.28, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(w * 0.28, -hy, 0), normal: new THREE.Vector3(0, -1, 0), kind: 'mount' },
-      { offset: new THREE.Vector3(w * 0.16, hy * 0.72, 0), normal: new THREE.Vector3(0, 1, 0), kind: 'mount' },
-    );
-  }
-
-  socketCache.set(shapeId, sockets);
-  return sockets;
+  if (!hasCustomScale || !scale) return base;
+  return base.map((sock) => ({
+    offset: new THREE.Vector3(
+      sock.offset.x * scale[0],
+      sock.offset.y * scale[1],
+      sock.offset.z * scale[2],
+    ),
+    normal: sock.normal.clone(),
+    kind: sock.kind,
+  }));
 }
 
 export interface MagneticTargetResult {
@@ -83,9 +99,6 @@ const _quatB = new THREE.Quaternion();
 const _sockWorldB = new THREE.Vector3();
 const _normWorldB = new THREE.Vector3();
 const _localDirA = new THREE.Vector3();
-const _invQuatB = new THREE.Quaternion();
-const _alignAxis = new THREE.Vector3();
-const _deltaQuat = new THREE.Quaternion();
 const _candCenter = new THREE.Vector3();
 const _localAxes: [THREE.Vector3, number][] = [
   [new THREE.Vector3(1, 0, 0), 0],
@@ -96,9 +109,9 @@ const _localAxes: [THREE.Vector3, number][] = [
   [new THREE.Vector3(0, 0, -1), 2],
 ];
 const _worldAxisA = new THREE.Vector3();
-const _bestAxisWorldA = new THREE.Vector3();
-const _localSnapQuat = new THREE.Quaternion();
-const _eulerSnap = new THREE.Euler();
+const _eulerA = new THREE.Euler(0, 0, 0, 'YXZ');
+const _eulerB = new THREE.Euler(0, 0, 0, 'YXZ');
+const _eulerSnap = new THREE.Euler(0, 0, 0, 'YXZ');
 
 export interface MagnetBodyCandidate {
   id: string;
@@ -106,11 +119,12 @@ export interface MagnetBodyCandidate {
   pos: { x: number; y: number; z: number };
   quat: { x: number; y: number; z: number; w: number };
   onPlot: boolean;
+  scale?: [number, number, number];
 }
 
 /**
  * Finds the nearest compatible face/end/mount socket on an existing block within magnetRange.
- * Returns null if all existing blocks are too far away (no magnetic attraction outside range).
+ * Keeps snapped elements horizon-upright (no pitch/roll flipping) and aligns yaw cleanly to partner B.
  */
 export function findBestMagneticTarget(
   blockA: MagnetBodyCandidate,
@@ -124,12 +138,19 @@ export function findBestMagneticTarget(
   // Range scales smoothly from 0.55m (weak) to 1.08m (strong) proportional to compact block scale
   const magnetRange = 0.55 + 0.53 * strengthNorm;
 
-  const sizeA = ELEMENT_MAP[blockA.shapeId].size;
+  const rawSizeA = ELEMENT_MAP[blockA.shapeId].size;
+  const scA = blockA.scale ?? [1, 1, 1];
+  const sizeA: [number, number, number] = [
+    rawSizeA[0] * scA[0],
+    rawSizeA[1] * scA[1],
+    rawSizeA[2] * scA[2],
+  ];
   const halfExtentsA: [number, number, number] = [sizeA[0] / 2, sizeA[1] / 2, sizeA[2] / 2];
   const maxDimA = Math.max(sizeA[0], sizeA[1], sizeA[2]);
 
   _posA.set(blockA.pos.x, blockA.pos.y, blockA.pos.z);
   _quatA.set(blockA.quat.x, blockA.quat.y, blockA.quat.z, blockA.quat.w);
+  _eulerA.setFromQuaternion(_quatA, 'YXZ');
 
   let bestScore = Infinity;
   let bestResult: MagneticTargetResult | null = null;
@@ -140,8 +161,13 @@ export function findBestMagneticTarget(
     if (alreadyConnectedCheck(blockA.id, b.id)) continue;
 
     _posB.set(b.pos.x, b.pos.y, b.pos.z);
-    const sizeB = ELEMENT_MAP[b.shapeId].size;
-    const maxDimB = Math.max(sizeB[0], sizeB[1], sizeB[2]);
+    const rawSizeB = ELEMENT_MAP[b.shapeId].size;
+    const scB = b.scale ?? [1, 1, 1];
+    const maxDimB = Math.max(
+      rawSizeB[0] * scB[0],
+      rawSizeB[1] * scB[1],
+      rawSizeB[2] * scB[2],
+    );
 
     // Coarse sphere check before socket iteration — far blocks immediately ignored
     const centerDist = _posA.distanceTo(_posB);
@@ -150,18 +176,16 @@ export function findBestMagneticTarget(
     }
 
     _quatB.set(b.quat.x, b.quat.y, b.quat.z, b.quat.w);
-    _invQuatB.copy(_quatB).invert();
+    _eulerB.setFromQuaternion(_quatB, 'YXZ');
 
-    // Compute nearest orthogonal 90-degree aligned orientation of A relative to B's frame
-    _localSnapQuat.copy(_invQuatB).multiply(_quatA);
-    _eulerSnap.setFromQuaternion(_localSnapQuat, 'YXZ');
-    _eulerSnap.x = Math.round(_eulerSnap.x / (Math.PI / 2)) * (Math.PI / 2);
-    _eulerSnap.y = Math.round(_eulerSnap.y / (Math.PI / 4)) * (Math.PI / 4); // allows 45° or 90° yaw steps cleanly
-    _eulerSnap.z = Math.round(_eulerSnap.z / (Math.PI / 2)) * (Math.PI / 2);
-    _deltaQuat.setFromEuler(_eulerSnap);
-    const alignedQuatA = _quatB.clone().multiply(_deltaQuat);
+    // Keep incoming architectural blocks horizon-upright (x=0, z=0) and snap yaw cleanly
+    // relative to partner B in 45° / 90° steps so walls, roofs, windows and doors never flip upside-down.
+    const relYaw = _eulerA.y - _eulerB.y;
+    const snappedRelYaw = Math.round(relYaw / (Math.PI / 2)) * (Math.PI / 2);
+    _eulerSnap.set(0, _eulerB.y + snappedRelYaw, 0, 'YXZ');
+    const alignedQuatA = new THREE.Quaternion().setFromEuler(_eulerSnap);
 
-    const socketsB = getElementSockets(b.shapeId);
+    const socketsB = getElementSockets(b.shapeId, b.scale);
     for (let s = 0; s < socketsB.length; s++) {
       const sock = socketsB[s];
       _sockWorldB.copy(sock.offset).applyQuaternion(_quatB).add(_posB);
@@ -179,7 +203,6 @@ export function findBestMagneticTarget(
         if (dot < bestDot) {
           bestDot = dot;
           bestAxisIdx = _localAxes[ax][1];
-          _bestAxisWorldA.copy(_worldAxisA);
         }
       }
 
@@ -189,8 +212,8 @@ export function findBestMagneticTarget(
         .copy(_sockWorldB)
         .addScaledVector(_normWorldB, halfAAlongNormal + 0.008);
 
-      // Keep above foundation top
-      if (_candCenter.y - halfAAlongNormal < 0.38) continue;
+      // Keep above foundation top (pad top = 0.40)
+      if (_candCenter.y - halfExtentsA[1] < 0.38) continue;
 
       const distToCenter = _posA.distanceTo(_candCenter);
       if (distToCenter > magnetRange) continue;

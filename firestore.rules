@@ -87,7 +87,7 @@ service cloud.firestore {
         && data.completedHouse is bool
         && data.buildMode in ['turn_based', 'free']
         && (!('currentTurnPlayerId' in data) || data.currentTurnPlayerId == null || (data.currentTurnPlayerId is string && data.currentTurnPlayerId.size() <= 128))
-        && data.blueprintId is string && data.blueprintId.size() >= 1 && data.blueprintId.size() <= 48
+        && data.blueprintId is string && data.blueprintId.size() >= 1 && data.blueprintId.size() <= 80
         && data.materials is map && data.materials.size() <= 30
         && data.slingshotSlots is list && data.slingshotSlots.size() >= 4 && data.slingshotSlots.size() <= 16 && data.slingshotSlots[0] is map
         && (!('timer' in data) || data.timer == null || data.timer is map)
@@ -147,13 +147,14 @@ service cloud.firestore {
 
     function isValidPlacedBlock(data) {
       return data.keys().hasAll(['id', 'teamId', 'shapeId', 'materialId', 'position', 'quaternion', 'ownerId', 'ownerName', 'ownerColor', 'settled', 'onPlot', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'teamId', 'shapeId', 'materialId', 'position', 'quaternion', 'velocity', 'ownerId', 'ownerName', 'ownerColor', 'settled', 'onPlot', 'isFoundation', 'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'teamId', 'shapeId', 'materialId', 'position', 'quaternion', 'scale', 'velocity', 'ownerId', 'ownerName', 'ownerColor', 'settled', 'onPlot', 'isFoundation', 'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'createdAt', 'updatedAt'])
         && isValidId(data.id) && data.id.size() <= 64
         && isValidId(data.teamId) && data.teamId.size() <= 64
         && data.shapeId is string && data.shapeId.size() >= 1 && data.shapeId.size() <= 32
         && data.materialId is string && data.materialId.size() >= 1 && data.materialId.size() <= 24
         && data.position is list && data.position.size() == 3 && data.position[0] is number && data.position[1] is number && data.position[2] is number
         && data.quaternion is list && data.quaternion.size() == 4 && data.quaternion[0] is number && data.quaternion[1] is number && data.quaternion[2] is number && data.quaternion[3] is number
+        && (!('scale' in data) || data.scale == null || (data.scale is list && data.scale.size() == 3 && data.scale[0] is number && data.scale[1] is number && data.scale[2] is number && data.scale[0] >= 0.4 && data.scale[0] <= 2.5 && data.scale[1] >= 0.4 && data.scale[1] <= 2.5 && data.scale[2] >= 0.4 && data.scale[2] <= 2.5))
         && (!('velocity' in data) || (data.velocity is list && data.velocity.size() == 3 && data.velocity[0] is number && data.velocity[1] is number && data.velocity[2] is number))
         && isValidId(data.ownerId)
         && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 24
@@ -164,6 +165,23 @@ service cloud.firestore {
         && (!('magnetLinks' in data) || (data.magnetLinks is list && data.magnetLinks.size() <= 12 && (data.magnetLinks.size() == 0 || data.magnetLinks[0] is string)))
         && (!('blueprintSlotId' in data) || data.blueprintSlotId == null || (data.blueprintSlotId is string && data.blueprintSlotId.size() <= 48))
         && (!('accuracyBonus' in data) || (data.accuracyBonus is number && data.accuracyBonus >= 0 && data.accuracyBonus <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomBlueprint(data) {
+      return data.keys().hasAll(['id', 'teamId', 'name', 'floors', 'slots', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'teamId', 'name', 'description', 'difficulty', 'floors', 'footprint', 'slots', 'createdBy', 'createdByName', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 48
+        && (!('description' in data) || (data.description is string && data.description.size() <= 200))
+        && (!('difficulty' in data) || (data.difficulty is string && data.difficulty.size() <= 48))
+        && data.floors is number && data.floors >= 1 && data.floors <= 5
+        && (!('footprint' in data) || (data.footprint is string && data.footprint.size() <= 32))
+        && data.slots is list && data.slots.size() >= 1 && data.slots.size() <= 60 && data.slots[0] is map
+        && isValidId(data.createdBy)
+        && data.createdByName is string && data.createdByName.size() >= 1 && data.createdByName.size() <= 24
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -386,6 +404,29 @@ service cloud.firestore {
             ]))
           );
         allow delete: if isSignedIn() && isValidId(teamId) && isValidId(blockId) && isTeamMember(teamId);
+      }
+
+      match /customBlueprints/{blueprintId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(blueprintId);
+        allow list: if isSignedIn() && resource.data.teamId is string;
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(blueprintId)
+          && isTeamMember(teamId)
+          && isValidCustomBlueprint(incoming())
+          && incoming().id == blueprintId
+          && incoming().teamId == teamId
+          && incoming().createdBy == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn() && isValidId(teamId) && isValidId(blueprintId)
+          && isTeamMember(teamId)
+          && isValidCustomBlueprint(incoming())
+          && incoming().id == existing().id
+          && incoming().teamId == existing().teamId
+          && incoming().createdBy == existing().createdBy
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time;
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(blueprintId)
+          && (isTeamCaptain(teamId) || existing().createdBy == request.auth.uid);
       }
 
       match /scoreLogs/{logId} {

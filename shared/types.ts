@@ -184,6 +184,7 @@ export interface BlueprintSlot {
   materialId: MaterialId;
   position: [number, number, number];
   yawDeg: number;
+  scale?: [number, number, number];
   isFoundation: boolean;
   points: number;
 }
@@ -196,6 +197,15 @@ export interface BlueprintDef {
   slots: BlueprintSlot[];
 }
 
+export interface CustomBlueprint extends BlueprintDef {
+  teamId: string;
+  floors: number;
+  footprint: string;
+  createdBy: string;
+  createdByName: string;
+  updatedAt: number;
+}
+
 export interface PlacedBlock3D {
   id: string;
   teamId: string;
@@ -203,6 +213,7 @@ export interface PlacedBlock3D {
   materialId: MaterialId;
   position: [number, number, number];
   quaternion: [number, number, number, number];
+  scale?: [number, number, number];
   velocity?: [number, number, number];
   ownerId: string;
   ownerName: string;
@@ -268,6 +279,7 @@ export interface TeamData {
   members: TeamMember[];
   joinRequests: JoinRequest[];
   blocks: PlacedBlock3D[];
+  customBlueprints?: CustomBlueprint[];
   scoreLogs: ScoreLogEntry[];
   completedHouse: boolean;
   likes: string[];

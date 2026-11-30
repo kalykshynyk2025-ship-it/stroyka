@@ -165,6 +165,7 @@ export function createElementMesh3D(
   materialId: MaterialId,
   bank: MaterialBank,
   ownerColor?: string,
+  scale?: [number, number, number],
 ): THREE.Group {
   const def = ELEMENT_MAP[shapeId] ?? ELEMENT_MAP.cube;
   const [w, h, d] = def.size;
@@ -272,6 +273,10 @@ export function createElementMesh3D(
     group.add(badge);
   }
 
+  if (scale) {
+    group.scale.set(scale[0], scale[1], scale[2]);
+  }
+
   return group;
 }
 
@@ -281,10 +286,16 @@ export function createCannonBodyForElement(
   position: [number, number, number],
   quaternion: [number, number, number, number],
   cannonMat: CANNON.Material,
+  scale?: [number, number, number],
 ): CANNON.Body {
   const def = ELEMENT_MAP[shapeId] ?? ELEMENT_MAP.cube;
   const matDef = MATERIAL_3D_MAP[materialId] ?? MATERIAL_3D_MAP.wood;
-  const [w, h, d] = def.size;
+  const sx = scale?.[0] ?? 1;
+  const sy = scale?.[1] ?? 1;
+  const sz = scale?.[2] ?? 1;
+  const w = def.size[0] * sx;
+  const h = def.size[1] * sy;
+  const d = def.size[2] * sz;
   const volume = Math.max(0.03, w * h * d);
   const mass = Number((volume * matDef.massMultiplier * 4.5).toFixed(2));
 
@@ -307,7 +318,7 @@ export function createCannonBodyForElement(
     position: new CANNON.Vec3(...position),
     quaternion: new CANNON.Quaternion(...quaternion),
     linearDamping: 0.08,
-    angularDamping: 0.18,
+    angularDamping: 0.22,
   });
   body.addShape(shape);
   return body;

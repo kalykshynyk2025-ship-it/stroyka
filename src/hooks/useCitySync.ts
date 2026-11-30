@@ -44,11 +44,13 @@ import {
   SHOP_ITEMS,
 } from '../../shared/catalog.ts';
 import type {
+  BlueprintSlot,
   BuildMode,
   BuildTimer,
   CaptainElection,
   ChatMessage,
   CityState,
+  CustomBlueprint,
   DynamiteLockState,
   DynamiteMode,
   JoinRequest,
@@ -138,10 +140,12 @@ export function useCitySync({
   const [authError, setAuthError] = useState('');
 
   const [publicPlayers, setPublicPlayers] = useState<PublicPlayer[]>([]);
-  const [rawTeams, setRawTeams] = useState<Omit<TeamData, 'members' | 'joinRequests' | 'blocks' | 'scoreLogs'>[]>([]);
+  const [rawTeams, setRawTeams] = useState<Omit<TeamData, 'members' | 'joinRequests' | 'blocks' | 'scoreLogs' | 'customBlueprints'>[]>([]);
+  const [rawTeamsLoaded, setRawTeamsLoaded] = useState(false);
   const [membersByTeam, setMembersByTeam] = useState<Record<string, TeamMember[]>>({});
   const [requestsByTeam, setRequestsByTeam] = useState<Record<string, JoinRequest[]>>({});
   const [blocksByTeam, setBlocksByTeam] = useState<Record<string, PlacedBlock3D[]>>({});
+  const [customBlueprintsByTeam, setCustomBlueprintsByTeam] = useState<Record<string, CustomBlueprint[]>>({});
   const [scoreLogsByTeam, setScoreLogsByTeam] = useState<Record<string, ScoreLogEntry[]>>({});
   const [teamChats, setTeamChats] = useState<Record<string, ChatMessage[]>>({});
   const [cityChat, setCityChat] = useState<ChatMessage[]>([]);
@@ -175,9 +179,11 @@ export function useCitySync({
         setNeedsProfileSetup(false);
         setPublicPlayers([]);
         setRawTeams([]);
+        setRawTeamsLoaded(false);
         setMembersByTeam({});
         setRequestsByTeam({});
         setBlocksByTeam({});
+        setCustomBlueprintsByTeam({});
         setScoreLogsByTeam({});
         setTeamChats({});
         setCityChat([]);
@@ -307,6 +313,7 @@ export function useCitySync({
           };
         });
         setRawTeams(list);
+        setRawTeamsLoaded(true);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'teams'),
     );
@@ -386,7 +393,17 @@ export function useCitySync({
     if (!authReady || !authUser || !profile || rawTeams.length === 0) return;
     const unsubs: (() => void)[] = [];
 
-    for (const t of rawTeams.slice(0, 24)) {
+    // Always include activeTeamId and any team referenced by current user's publicPlayer record
+    const myPubTeamId = publicPlayers.find((p) => p.uid === authUser.uid)?.teamId ?? null;
+    const priorityIds = new Set<string>();
+    if (activeTeamId) priorityIds.add(activeTeamId);
+    if (myPubTeamId) priorityIds.add(myPubTeamId);
+    const prioritizedTeams = [
+      ...rawTeams.filter((t) => priorityIds.has(t.id)),
+      ...rawTeams.filter((t) => !priorityIds.has(t.id)),
+    ].slice(0, 48);
+
+    for (const t of prioritizedTeams) {
       const mPath = `teams/${t.id}/members`;
       unsubs.push(
         onSnapshot(
@@ -422,6 +439,9 @@ export function useCitySync({
           (snap) => {
             const list: PlacedBlock3D[] = snap.docs.map((d) => {
               const v = d.data();
+              const rawScale = Array.isArray(v.scale) && v.scale.length === 3
+                ? ([Number(v.scale[0]) || 1, Number(v.scale[1]) || 1, Number(v.scale[2]) || 1] as [number, number, number])
+                : undefined;
               return {
                 id: String(v.id || d.id),
                 teamId: t.id,
@@ -429,6 +449,7 @@ export function useCitySync({
                 materialId: v.materialId,
                 position: v.position as [number, number, number],
                 quaternion: v.quaternion as [number, number, number, number],
+                ...(rawScale ? { scale: rawScale } : {}),
                 velocity: v.velocity as [number, number, number] | undefined,
                 ownerId: String(v.ownerId || ''),
                 ownerName: String(v.ownerName || 'Игрок'),
@@ -467,6 +488,63 @@ export function useCitySync({
         ),
       );
 
+      // Custom blueprints subcollection
+      const cbPath = `teams/${t.id}/customBlueprints`;
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'teams', t.id, 'customBlueprints'), orderBy('updatedAt', 'desc')),
+          (snap) => {
+            const list: CustomBlueprint[] = snap.docs.map((d) => {
+              const v = d.data();
+              const slots = Array.isArray(v.slots)
+                ? (v.slots as Array<Partial<BlueprintSlot> & { rotationY?: number }>).map(
+                    (s, idx) => ({
+                      id: String(s.id || `slot-${idx + 1}`),
+                      stage: Math.max(1, Math.min(4, Math.round(Number(s.stage ?? 1)))),
+                      label: String(s.label || `Элемент ${idx + 1}`),
+                      shapeId: (s.shapeId ?? 'cube') as BlueprintSlot['shapeId'],
+                      materialId: (s.materialId ?? 'brick') as BlueprintSlot['materialId'],
+                      position: (Array.isArray(s.position) && s.position.length === 3
+                        ? [Number(s.position[0]), Number(s.position[1]), Number(s.position[2])]
+                        : [0, 0.5, 0]) as [number, number, number],
+                      yawDeg: Number(s.yawDeg ?? s.rotationY ?? 0),
+                      ...(Array.isArray(s.scale) && s.scale.length === 3
+                        ? {
+                            scale: [
+                              Number(s.scale[0]),
+                              Number(s.scale[1]),
+                              Number(s.scale[2]),
+                            ] as [number, number, number],
+                          }
+                        : {}),
+                      isFoundation: Boolean(s.isFoundation ?? Number(s.stage ?? 1) === 1),
+                      points: Number(s.points ?? 20),
+                    }),
+                  )
+                : [];
+              const floorsNum = Math.max(1, Math.min(5, Number(v.floors ?? 1)));
+              return {
+                id: String(v.id || d.id),
+                teamId: t.id,
+                name: String(v.name || 'Свой проект'),
+                description: String(
+                  v.description || v.subtitle || `Авторский чертёж команды (${v.footprint || '4×4 м'})`,
+                ),
+                difficulty: String(v.difficulty || `${floorsNum} эт. · ${slots.length} эл.`),
+                floors: floorsNum,
+                footprint: String(v.footprint || '4×4 м'),
+                createdBy: String(v.createdBy || ''),
+                createdByName: String(v.createdByName || 'Строитель'),
+                updatedAt: tsToMs(v.updatedAt),
+                slots,
+              };
+            });
+            setCustomBlueprintsByTeam((prev) => ({ ...prev, [t.id]: list }));
+          },
+          (err) => handleFirestoreError(err, OperationType.LIST, cbPath),
+        ),
+      );
+
       // JoinRequests query strictly complies with firestore.rules (captain sees all for their team; others see only their own)
       const jrPath = `teams/${t.id}/joinRequests`;
       const jrQuery =
@@ -500,7 +578,7 @@ export function useCitySync({
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, authUser, Boolean(profile), teamIdsKey]);
+  }, [authReady, authUser, Boolean(profile), teamIdsKey, activeTeamId]);
 
   // 6. Active Team ScoreLogs & TeamChat
   const myTeamIdFromMembers = useMemo(() => {
@@ -578,6 +656,53 @@ export function useCitySync({
     };
   }, [authReady, authUser, Boolean(profile), subscribedTeamId, membersByTeam[subscribedTeamId ?? '']?.length]);
 
+  const teamsHydrated = useMemo(() => {
+    if (!authReady || !authUser || !profile) return false;
+    if (!rawTeamsLoaded) return false;
+    if (rawTeams.length === 0) return true;
+    return rawTeams.slice(0, 48).every((t) => Array.isArray(membersByTeam[t.id]));
+  }, [authReady, authUser, Boolean(profile), rawTeamsLoaded, rawTeams, membersByTeam]);
+
+  // Verify existing team membership from live state + Firestore directly before ever creating a new plot
+  const resolveExistingTeamId = useCallback(async (): Promise<string | null> => {
+    if (myTeamIdFromMembers) return myTeamIdFromMembers;
+    const uid = authUser?.uid;
+    if (!uid) return null;
+
+    // Check publicPlayers cache & Firestore doc
+    const cachedPubTeamId = publicPlayers.find((p) => p.uid === uid)?.teamId ?? null;
+    if (cachedPubTeamId) {
+      const mSnap = await getDoc(doc(db, 'teams', cachedPubTeamId, 'members', uid)).catch(() => null);
+      if (mSnap?.exists()) return cachedPubTeamId;
+    }
+
+    try {
+      const pubSnap = await getDoc(doc(db, 'publicPlayers', uid));
+      const pubTeamId = pubSnap.exists() ? (pubSnap.data()?.teamId as string | null) : null;
+      if (pubTeamId) {
+        const mSnap = await getDoc(doc(db, 'teams', pubTeamId, 'members', uid)).catch(() => null);
+        if (mSnap?.exists()) return pubTeamId;
+      }
+
+      const teamsSnap = await getDocs(collection(db, 'teams'));
+      const candidates = teamsSnap.docs;
+      // Fast check captainId first
+      const captainMatch = candidates.find((d) => d.data()?.captainId === uid);
+      if (captainMatch) return captainMatch.id;
+
+      // Check member docs in parallel batches
+      const checks = await Promise.all(
+        candidates.slice(0, 48).map(async (d) => {
+          const mSnap = await getDoc(doc(db, 'teams', d.id, 'members', uid)).catch(() => null);
+          return mSnap?.exists() ? d.id : null;
+        }),
+      );
+      return checks.find((id): id is string => Boolean(id)) ?? null;
+    } catch {
+      return myTeamIdFromMembers ?? null;
+    }
+  }, [myTeamIdFromMembers, authUser, publicPlayers]);
+
   // Combine CityState seamlessly
   const city: CityState = useMemo(() => {
     const pubOnlineMap = new Map(publicPlayers.map((p) => [p.uid, p.online]));
@@ -592,6 +717,7 @@ export function useCitySync({
         joinRequests: requestsByTeam[t.id] ?? [],
         blocks: blocksByTeam[t.id] ?? [],
         scoreLogs: scoreLogsByTeam[t.id] ?? [],
+        customBlueprints: customBlueprintsByTeam[t.id] ?? [],
       };
     });
     return {
@@ -601,7 +727,7 @@ export function useCitySync({
       teamChats,
       onlinePlayers: publicPlayers,
     };
-  }, [rawTeams, membersByTeam, requestsByTeam, blocksByTeam, scoreLogsByTeam, targetHouses, cityChat, teamChats, publicPlayers]);
+  }, [rawTeams, membersByTeam, requestsByTeam, blocksByTeam, scoreLogsByTeam, customBlueprintsByTeam, targetHouses, cityChat, teamChats, publicPlayers]);
 
   // --- AUTH ACTIONS ---
   const createAccountRecords = async (
@@ -1381,8 +1507,9 @@ export function useCitySync({
 
   const addSlingshotSlot = useCallback(
     async (teamId: string, candidate: Omit<SlingshotSlot, 'playerId'>) => {
+      const p = profileRef.current;
       const team = city.teams.find((t) => t.id === teamId);
-      if (!team) return;
+      if (!p || !team || team.captainId !== p.id) return;
       if (team.slingshotSlots.length >= 16) return;
       if (team.slingshotSlots.some((s) => s.id === candidate.id)) return;
       const nextSlots: SlingshotSlot[] = [
@@ -1497,8 +1624,12 @@ export function useCitySync({
 
   // --- GAMEPLAY & ARENA ACTIONS ---
   const setBuildMode = useCallback(async (teamId: string, buildMode: BuildMode) => {
+    const p = profileRef.current;
     const team = city.teams.find((t) => t.id === teamId);
-    if (!team) return;
+    if (!p || !team) return;
+    if (team.captainId !== p.id) {
+      throw new Error('Только капитан может переключать режим стройки.');
+    }
     try {
       await updateDoc(doc(db, 'teams', teamId), {
         buildMode,
@@ -1511,6 +1642,12 @@ export function useCitySync({
   }, [city.teams]);
 
   const setBlueprintId = useCallback(async (teamId: string, blueprintId: string) => {
+    const p = profileRef.current;
+    const team = city.teams.find((t) => t.id === teamId);
+    if (!p || !team) return;
+    if (team.captainId !== p.id) {
+      throw new Error('Только капитан может выбирать активный чертёж дома.');
+    }
     try {
       await updateDoc(doc(db, 'teams', teamId), {
         blueprintId,
@@ -1519,7 +1656,142 @@ export function useCitySync({
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `teams/${teamId}`);
     }
-  }, []);
+  }, [city.teams]);
+
+  const saveCustomBlueprint = useCallback(
+    async (
+      teamId: string,
+      draft: {
+        id?: string;
+        name: string;
+        subtitle?: string;
+        icon?: string;
+        accent?: string;
+        floors: number;
+        footprint: string;
+        slots: BlueprintSlot[];
+      },
+    ): Promise<string> => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team) throw new Error('Команда не найдена.');
+      if (!team.members.some((m) => m.id === p.id)) {
+        throw new Error('Создавать чертежи могут только участники команды.');
+      }
+      const cleanName = sanitizeText(draft.name, 40);
+      if (cleanName.length < 2) {
+        throw new Error('Название чертежа должно содержать минимум 2 символа.');
+      }
+      if (!Array.isArray(draft.slots) || draft.slots.length === 0) {
+        throw new Error('Добавьте в чертёж хотя бы один строительный элемент.');
+      }
+
+      const existingBp = draft.id
+        ? (team.customBlueprints ?? []).find((b) => b.id === draft.id)
+        : undefined;
+      const bpId =
+        existingBp?.id ??
+        `cbp-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+
+      const floorsNum = Math.max(1, Math.min(5, Math.round(Number(draft.floors) || 1)));
+      const footprintStr = sanitizeText(draft.footprint || '4×4 м', 32) || '4×4 м';
+
+      const cleanSlots: BlueprintSlot[] = draft.slots.slice(0, 60).map((s, idx) => {
+        const stg = Math.max(1, Math.min(4, Math.round(Number(s.stage ?? 1))));
+        return {
+          id: sanitizeText(s.id || `slot-${idx + 1}`, 40),
+          stage: stg,
+          label: sanitizeText(s.label || `Элемент ${idx + 1}`, 40),
+          shapeId: s.shapeId,
+          materialId: s.materialId,
+          position: [
+            Math.round(Number(s.position[0]) * 100) / 100,
+            Math.round(Number(s.position[1]) * 100) / 100,
+            Math.round(Number(s.position[2]) * 100) / 100,
+          ] as [number, number, number],
+          yawDeg: Math.round(Number(s.yawDeg ?? 0)),
+          isFoundation: Boolean(s.isFoundation ?? stg === 1),
+          points: Math.max(5, Math.min(100, Math.round(Number(s.points ?? 20)))),
+          ...(Array.isArray(s.scale) && s.scale.length === 3
+            ? {
+                scale: [
+                  Math.max(0.5, Math.min(2.2, Math.round(Number(s.scale[0]) * 100) / 100)),
+                  Math.max(0.5, Math.min(2.2, Math.round(Number(s.scale[1]) * 100) / 100)),
+                  Math.max(0.5, Math.min(2.2, Math.round(Number(s.scale[2]) * 100) / 100)),
+                ] as [number, number, number],
+              }
+            : {}),
+        };
+      });
+
+      const descriptionStr = sanitizeText(
+        draft.subtitle || `Авторский проект от ${p.name} · ${footprintStr}`,
+        180,
+      );
+      const difficultyStr = sanitizeText(
+        `${floorsNum} эт. · ${cleanSlots.length} эл.`,
+        48,
+      );
+
+      try {
+        const ref = doc(db, 'teams', teamId, 'customBlueprints', bpId);
+        if (existingBp) {
+          await updateDoc(ref, {
+            name: cleanName,
+            description: descriptionStr,
+            difficulty: difficultyStr,
+            floors: floorsNum,
+            footprint: footprintStr,
+            slots: cleanSlots,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(ref, {
+            id: bpId,
+            teamId,
+            name: cleanName,
+            description: descriptionStr,
+            difficulty: difficultyStr,
+            floors: floorsNum,
+            footprint: footprintStr,
+            createdBy: p.id,
+            createdByName: sanitizeText(p.name, 24) || 'Строитель',
+            slots: cleanSlots,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        return bpId;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `teams/${teamId}/customBlueprints/${bpId}`);
+      }
+    },
+    [city.teams],
+  );
+
+  const deleteCustomBlueprint = useCallback(
+    async (teamId: string, blueprintId: string) => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team) return;
+      const existing = team.customBlueprints?.find((b) => b.id === blueprintId);
+      if (team.captainId !== p.id && existing?.createdBy !== p.id) {
+        throw new Error('Удалить чертёж может только автор или капитан команды.');
+      }
+      try {
+        await deleteDoc(doc(db, 'teams', teamId, 'customBlueprints', blueprintId));
+        if (team.blueprintId === blueprintId && team.captainId === p.id) {
+          await updateDoc(doc(db, 'teams', teamId), {
+            blueprintId: 'cottage',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `teams/${teamId}/customBlueprints/${blueprintId}`);
+      }
+    },
+    [city.teams],
+  );
 
   const launchBlock = useCallback(
     async (block: PlacedBlock3D) => {
@@ -1551,6 +1823,7 @@ export function useCitySync({
         materialId: block.materialId,
         position: block.position,
         quaternion: block.quaternion,
+        ...(block.scale ? { scale: block.scale } : {}),
         ownerId: p.id,
         ownerName: p.name,
         ownerColor: p.color,
@@ -1954,7 +2227,7 @@ export function useCitySync({
         throw new Error('Только капитан может удалить команду.');
       }
 
-      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs'] as const;
+      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs', 'customBlueprints'] as const;
       const refsToDelete = [];
       for (const sub of subNames) {
         const snap = await getDocs(collection(db, 'teams', teamId, sub));
@@ -2160,6 +2433,9 @@ export function useCitySync({
   // --- TIMER & CAPTAIN PENALTY + AUTOMATIC CAPTAIN ELECTION ---
   const startBuildTimer = useCallback(
     async (teamId: string, label: string, targetStage: number, durationSec: number, penaltyPoints = 35, rewardPoints = 80) => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team || team.captainId !== p.id) return;
       const now = Date.now();
       const timer: BuildTimer = {
         active: true,
@@ -2181,7 +2457,7 @@ export function useCitySync({
         handleFirestoreError(err, OperationType.UPDATE, `teams/${teamId}`);
       }
     },
-    [],
+    [city.teams],
   );
 
   const resolveBuildTimer = useCallback(
@@ -2539,6 +2815,8 @@ export function useCitySync({
     authError,
     setAuthError,
     connected: authReady && Boolean(authUser) && Boolean(profile),
+    teamsHydrated,
+    resolveExistingTeamId,
     city,
     incomingInvites,
     registerWithEmail,
@@ -2563,6 +2841,8 @@ export function useCitySync({
     respondToInvite,
     setBuildMode,
     setBlueprintId,
+    saveCustomBlueprint,
+    deleteCustomBlueprint,
     launchBlock,
     syncBlocks,
     reclaimFallenBlock,

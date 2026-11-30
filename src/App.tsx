@@ -104,8 +104,9 @@ export default function App() {
     setAppError('');
     setArenaBusy(true);
     try {
-      if (myTeam) {
-        setActiveArenaTeamId(myTeam.id);
+      const existingId = myTeam?.id ?? (await citySync.resolveExistingTeamId());
+      if (existingId) {
+        setActiveArenaTeamId(existingId);
         setScreen('arena');
         return;
       }
@@ -146,8 +147,9 @@ export default function App() {
     setAppError('');
     setArenaBusy(true);
     try {
-      if (myTeam) {
-        setActiveArenaTeamId(myTeam.id);
+      const existingId = myTeam?.id ?? (await citySync.resolveExistingTeamId());
+      if (existingId) {
+        setActiveArenaTeamId(existingId);
         setScreen('arena');
         return;
       }
@@ -243,6 +245,8 @@ export default function App() {
         onBuyMaterial={citySync.buyMaterialPack}
         onSetBuildMode={citySync.setBuildMode}
         onSetBlueprint={citySync.setBlueprintId}
+        onSaveCustomBlueprint={citySync.saveCustomBlueprint}
+        onDeleteCustomBlueprint={citySync.deleteCustomBlueprint}
         onStartTimer={(tId, label, stage, sec) =>
           citySync.startBuildTimer(tId, label, stage, sec)
         }
@@ -303,6 +307,10 @@ export default function App() {
         onAddSlingshotSlot={citySync.addSlingshotSlot}
         onInvitePlayer={citySync.sendTeamInvite}
         onSetBuildMode={citySync.setBuildMode}
+        onSetBlueprint={citySync.setBlueprintId}
+        onSaveCustomBlueprint={citySync.saveCustomBlueprint}
+        onDeleteCustomBlueprint={citySync.deleteCustomBlueprint}
+        onSendChat={citySync.sendChat}
         onResetProject={citySync.resetTeamProject}
         onDeleteTeam={async (teamId) => {
           await citySync.deleteTeam(teamId);

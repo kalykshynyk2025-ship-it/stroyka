@@ -3,10 +3,13 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
+  Compass,
   Crown,
+  Eye,
   Heart,
   LogOut,
   Map as MapIcon,
+  Pencil,
   Plus,
   RefreshCw,
   Shield,
@@ -16,20 +19,29 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { BLUEPRINT_TEMPLATES } from '../../shared/blueprints.ts';
+import {
+  BLUEPRINT_TEMPLATES,
+  getBlueprintById,
+  getBlueprintSlotProgress,
+} from '../../shared/blueprints.ts';
 import {
   EXTRA_SLINGSHOT_CANDIDATES,
   PLAYER_COLORS,
   TEAM_EMBLEMS,
 } from '../../shared/catalog.ts';
 import type {
+  BlueprintDef,
+  BlueprintSlot,
   BuildMode,
   CityState,
+  CustomBlueprint,
   PlayerProfile,
   PublicPlayer,
   SlingshotSlot,
   TeamData,
 } from '../../shared/types.ts';
+import { BlueprintEditor3D } from './BlueprintEditor3D.tsx';
+import { BlueprintPreview3DModal } from './BlueprintPreview3DModal.tsx';
 import { PlayerAvatar } from './GameIcons.tsx';
 
 interface TeamHubViewProps {
@@ -55,6 +67,22 @@ interface TeamHubViewProps {
   onAddSlingshotSlot: (teamId: string, candidate: Omit<SlingshotSlot, 'playerId'>) => Promise<void>;
   onInvitePlayer: (teamId: string, target: PublicPlayer, slingshotSlotId: string) => Promise<void>;
   onSetBuildMode: (teamId: string, mode: BuildMode) => Promise<void>;
+  onSetBlueprint?: (teamId: string, blueprintId: string) => Promise<void>;
+  onSaveCustomBlueprint?: (
+    teamId: string,
+    draft: {
+      id?: string;
+      name: string;
+      subtitle?: string;
+      icon?: string;
+      accent?: string;
+      floors: number;
+      footprint: string;
+      slots: BlueprintSlot[];
+    },
+  ) => Promise<string>;
+  onDeleteCustomBlueprint?: (teamId: string, blueprintId: string) => Promise<void>;
+  onSendChat?: (channel: 'city' | 'team', text: string, teamId?: string) => Promise<void>;
   onResetProject: (teamId: string, nextBlueprintId?: string) => Promise<void>;
   onDeleteTeam: (teamId: string) => Promise<void>;
   onEnterArena: (teamId: string) => void;
@@ -78,6 +106,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   onAddSlingshotSlot,
   onInvitePlayer,
   onSetBuildMode,
+  onSetBlueprint,
+  onSaveCustomBlueprint,
+  onDeleteCustomBlueprint,
+  onSendChat,
   onResetProject,
   onDeleteTeam,
   onEnterArena,
@@ -102,10 +134,17 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   } | null>(null);
   const [projectModal, setProjectModal] = useState<'reset' | 'delete' | null>(null);
   const [resetBlueprintChoice, setResetBlueprintChoice] = useState<string>('free');
+  const [previewBlueprint, setPreviewBlueprint] = useState<BlueprintDef | null>(null);
+  const [editorInitialBlueprint, setEditorInitialBlueprint] = useState<CustomBlueprint | null | undefined>(undefined);
 
   const isCaptain = myTeam?.captainId === player.id;
   const myMember = myTeam?.members.find((m) => m.id === player.id);
   const canAccept = isCaptain || myMember?.role === 'helper';
+  const myTeamCaptain = myTeam?.members.find((m) => m.id === myTeam.captainId || m.role === 'captain');
+  const myTeamBp = myTeam ? getBlueprintById(myTeam.blueprintId, myTeam.customBlueprints) : null;
+  const myTeamBpProg = myTeam
+    ? getBlueprintSlotProgress(myTeam.blueprintId, myTeam.blocks, myTeam.customBlueprints)
+    : null;
 
   const sortedTeams = [...city.teams].sort((a, b) => b.score - a.score);
 
@@ -266,6 +305,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   {city.teams.map((t) => {
                     const isMine = myTeam?.id === t.id;
                     const requested = t.joinRequests.some((r) => r.playerId === player.id);
+                    const captainMember = t.members.find(
+                      (m) => m.id === t.captainId || m.role === 'captain',
+                    );
+                    const bpDef = getBlueprintById(t.blueprintId, t.customBlueprints);
                     return (
                       <div
                         key={t.id}
@@ -290,6 +333,15 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                           </div>
 
                           <div className="text-xs text-slate-600 space-y-1 tabular-nums">
+                            <div className="flex items-center gap-1.5 font-bold text-[#2E1065]">
+                              <Crown className="w-3.5 h-3.5 text-[#FFB83D] shrink-0" />
+                              <span className="truncate">
+                                Капитан: {captainMember?.name ?? 'Назначается'}
+                              </span>
+                            </div>
+                            <div>
+                              Чертёж: <span className="font-bold text-[#7548E8]">{bpDef.name}</span>
+                            </div>
                             <div>
                               Рогаток занято: {t.members.length}/{t.slingshotSlots.length} · Участок #{t.plotIndex + 1}
                             </div>
@@ -482,11 +534,23 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
               <div className="lg:col-span-7 space-y-4">
                 <div className="bg-white rounded-2xl p-4 border border-[#7548E8]/15 flex flex-wrap items-center justify-between gap-3">
                   <div>
-                    <h2 className="font-display font-black text-xl text-[#2E1065]">
-                      {myTeam.name}
-                    </h2>
-                    <p className="text-xs font-semibold text-slate-600 tabular-nums">
-                      Участок #{myTeam.plotIndex + 1} · Очков: {myTeam.score} · Рогаток: {myTeam.slingshotSlots.length}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="font-display font-black text-xl text-[#2E1065]">
+                        {myTeam.name}
+                      </h2>
+                      {isCaptain ? (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-[#FFB83D]/25 border border-[#FFB83D] text-[#8A4F00] font-display font-black text-[11px]">
+                          <Crown className="w-3 h-3 text-[#D97706]" />
+                          <span>ВЫ КАПИТАН</span>
+                        </span>
+                      ) : (
+                        <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-slate-700 font-display font-extrabold text-[11px]">
+                          <span>Капитан: {myTeamCaptain?.name ?? '—'}</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs font-semibold text-slate-600 tabular-nums mt-0.5">
+                      Участок #{myTeam.plotIndex + 1} · Очков команды: {myTeam.score} · Рогаток: {myTeam.slingshotSlots.length}
                     </p>
                   </div>
 
@@ -520,6 +584,116 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   </div>
                 </div>
 
+                {/* Team Blueprint Studio & Active Project Card */}
+                {myTeamBp && (
+                  <div className="bg-white/95 rounded-2xl p-4 border border-[#7548E8]/15 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-[11px] font-extrabold text-[#7548E8] uppercase flex items-center gap-1.5">
+                          <Compass className="w-3.5 h-3.5" />
+                          <span>Чертёж стройки</span>
+                        </div>
+                        <div className="font-display font-black text-base text-[#2E1065]">
+                          {myTeamBp.name}
+                          {myTeamBp.slots.length > 0 && myTeamBpProg && (
+                            <span className="ml-2 text-xs font-mono font-extrabold text-[#059669]">
+                              {myTeamBpProg.filled}/{myTeamBpProg.total} слотов · Этап {myTeamBpProg.activeStage}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        {myTeamBp.slots.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setPreviewBlueprint(myTeamBp)}
+                            className="px-3 py-1.5 rounded-xl bg-[#48C9D8]/20 hover:bg-[#48C9D8]/35 text-[#161038] font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Eye className="w-3.5 h-3.5 text-[#0E7490]" />
+                            <span>Посмотреть чертёж</span>
+                          </button>
+                        )}
+                        {onSaveCustomBlueprint && (
+                          <button
+                            type="button"
+                            onClick={() => setEditorInitialBlueprint(null)}
+                            className="px-3 py-1.5 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] text-[#2E1065] font-display font-black text-xs flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5 text-[#7548E8]" />
+                            <span>Создать свой чертёж</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {isCaptain && onSetBlueprint ? (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        <span className="text-[11px] font-bold text-slate-600">
+                          Сменить активный чертёж:
+                        </span>
+                        <select
+                          value={myTeam.blueprintId}
+                          onChange={(e) => void onSetBlueprint(myTeam.id, e.target.value)}
+                          className="px-3 py-1.5 rounded-xl bg-[#F5E8D0]/60 border border-[#7548E8]/25 font-bold text-xs text-[#2E1065]"
+                        >
+                          {BLUEPRINT_TEMPLATES.map((bp) => (
+                            <option key={bp.id} value={bp.id}>
+                              {bp.name} ({bp.slots.length} эл.)
+                            </option>
+                          ))}
+                          {(myTeam.customBlueprints ?? []).map((cb) => (
+                            <option key={cb.id} value={cb.id}>
+                              ★ {cb.name} ({cb.slots.length} эл.)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] font-semibold text-slate-500">
+                        Активный чертёж стройки выбирает только капитан ({myTeamCaptain?.name ?? 'капитан'}). Вы можете осмотреть его в 3D или предложить свой вариант в редакторе.
+                      </div>
+                    )}
+
+                    {(myTeam.customBlueprints?.length ?? 0) > 0 && (
+                      <div className="pt-1 space-y-1.5">
+                        <div className="text-[10px] font-extrabold text-slate-500 uppercase">
+                          Командные чертежи ({myTeam.customBlueprints?.length})
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {(myTeam.customBlueprints ?? []).map((cb) => (
+                            <div
+                              key={cb.id}
+                              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl border text-xs font-bold ${
+                                myTeam.blueprintId === cb.id
+                                  ? 'bg-[#7548E8] text-white border-[#7548E8]'
+                                  : 'bg-[#F5E8D0]/60 text-[#2E1065] border-[#7548E8]/15'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => setPreviewBlueprint(cb)}
+                                className="hover:underline cursor-pointer"
+                                title="Посмотреть в 3D"
+                              >
+                                {cb.name} ({cb.slots.length})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditorInitialBlueprint(cb)}
+                                className="opacity-80 hover:opacity-100 cursor-pointer"
+                                title="Редактировать"
+                              >
+                                <Pencil className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Members & Assigned Slingshots */}
                 <div className="space-y-2.5">
                   <div className="text-xs font-extrabold text-[#7548E8] uppercase">
@@ -527,24 +701,39 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   </div>
                   {myTeam.members.map((m) => {
                     const slot = myTeam.slingshotSlots.find((s) => s.id === m.slingshotSlotId);
+                    const memberIsCaptain = m.role === 'captain' || m.id === myTeam.captainId;
+                    const memberIsHelper = !memberIsCaptain && m.role === 'helper';
                     return (
                       <div
                         key={m.id}
-                        className="bg-white/90 rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3"
+                        className={`rounded-2xl p-3 flex flex-wrap items-center justify-between gap-3 border ${
+                          memberIsCaptain
+                            ? 'bg-amber-50/90 border-amber-300'
+                            : 'bg-white/90 border-transparent'
+                        }`}
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <PlayerAvatar avatarId={m.avatarId} color={m.color} size={38} />
                           <div className="min-w-0">
-                            <div className="font-display font-extrabold text-sm text-[#2E1065] flex items-center gap-1.5">
+                            <div className="font-display font-extrabold text-sm text-[#2E1065] flex flex-wrap items-center gap-1.5">
                               <span className="truncate">{m.name}</span>
-                              {m.role === 'captain' && (
-                                <Crown className="w-3.5 h-3.5 text-[#FFB83D] shrink-0" />
-                              )}
-                              {m.role === 'helper' && (
-                                <Shield className="w-3.5 h-3.5 text-[#48C9D8] shrink-0" />
+                              {memberIsCaptain ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFB83D] text-[#3B1805] font-display font-black text-[10px]">
+                                  <Crown className="w-3 h-3 shrink-0" />
+                                  <span>КАПИТАН</span>
+                                </span>
+                              ) : memberIsHelper ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#48C9D8]/25 text-[#0E7490] font-display font-black text-[10px]">
+                                  <Shield className="w-3 h-3 shrink-0" />
+                                  <span>ПОМОЩНИК</span>
+                                </span>
+                              ) : (
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-display font-extrabold text-[10px]">
+                                  УЧАСТНИК
+                                </span>
                               )}
                             </div>
-                            <div className="text-[11px] text-slate-500 tabular-nums">
+                            <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
                               {slot?.label ?? 'Рогатка'} · {m.score} б. · {m.blocksLaunched} бросков · {m.accuracyHits} точных
                             </div>
                           </div>
@@ -616,7 +805,7 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 )}
 
                 {/* Captain Danger Zone: Reset Project / Delete Team */}
-                {isCaptain && (
+                {isCaptain ? (
                   <div className="bg-rose-50/90 border-2 border-rose-200 rounded-2xl p-4 space-y-2.5">
                     <div className="text-xs font-extrabold text-[#9E2F23] uppercase">
                       Управление строительным проектом (только капитан)
@@ -645,6 +834,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         <span>Удалить команду</span>
                       </button>
                     </div>
+                  </div>
+                ) : (
+                  <div className="bg-white/75 border border-[#7548E8]/15 rounded-2xl p-3.5 text-xs text-slate-600">
+                    <span className="font-bold text-[#2E1065]">Права участника:</span> вы можете строить, общаться в чате и создавать чертежи для команды. Управление составом, рогатками и сброс проекта доступны только капитану ({myTeamCaptain?.name ?? 'капитану'}).
                   </div>
                 )}
               </div>
@@ -895,6 +1088,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         {bp.name}
                       </option>
                     ))}
+                    {(myTeam.customBlueprints ?? []).map((cb) => (
+                      <option key={cb.id} value={cb.id}>
+                        ★ {cb.name}
+                      </option>
+                    ))}
                   </select>
                 </div>
               </div>
@@ -949,6 +1147,53 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {previewBlueprint && myTeam && myTeamBpProg && (
+        <BlueprintPreview3DModal
+          blueprint={previewBlueprint}
+          team={myTeam}
+          isCaptain={Boolean(isCaptain)}
+          filledSlotIds={myTeamBpProg.filledSlotIds}
+          onSelectForBuild={
+            isCaptain && onSetBlueprint
+              ? async (bpId) => {
+                  await onSetBlueprint(myTeam.id, bpId);
+                  setPreviewBlueprint(null);
+                  showNotice('Активный чертёж обновлён!');
+                }
+              : undefined
+          }
+          onEditCustom={
+            (myTeam.customBlueprints ?? []).some((c) => c.id === previewBlueprint.id)
+              ? () => {
+                  const found = (myTeam.customBlueprints ?? []).find(
+                    (c) => c.id === previewBlueprint.id,
+                  );
+                  if (found) {
+                    setPreviewBlueprint(null);
+                    setEditorInitialBlueprint(found);
+                  }
+                }
+              : undefined
+          }
+          onClose={() => setPreviewBlueprint(null)}
+        />
+      )}
+
+      {editorInitialBlueprint !== undefined && myTeam && onSaveCustomBlueprint && onDeleteCustomBlueprint && onSetBlueprint && (
+        <BlueprintEditor3D
+          team={myTeam}
+          player={player}
+          isCaptain={Boolean(isCaptain)}
+          teamChat={city.teamChats[myTeam.id] ?? []}
+          initialBlueprint={editorInitialBlueprint}
+          onSaveCustomBlueprint={onSaveCustomBlueprint}
+          onDeleteCustomBlueprint={onDeleteCustomBlueprint}
+          onActivateBlueprint={onSetBlueprint}
+          onSendChat={onSendChat ?? (async () => {})}
+          onClose={() => setEditorInitialBlueprint(undefined)}
+        />
       )}
     </div>
   );

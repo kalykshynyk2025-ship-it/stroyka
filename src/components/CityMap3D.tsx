@@ -5,9 +5,12 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import {
   ArrowLeft,
   Building2,
+  Compass,
+  Crown,
   Eye,
   Heart,
   Hammer,
+  Shield,
   ThumbsUp,
   Trophy,
   Users,
@@ -29,15 +32,84 @@ interface CityMap3DProps {
   onBackToMenu: () => void;
 }
 
-function getPlotCoordinates(plotIndex: number): [number, number] {
+function getPlotWorldCenter(plotIndex: number): [number, number] {
   const cols = 4;
   const spacingX = 14;
   const spacingZ = 13;
   const col = plotIndex % cols;
   const row = Math.floor(plotIndex / cols);
-  const x = (col - 1.5) * spacingX;
-  const z = (row - 0.5) * spacingZ;
-  return [x, z];
+  const px = (col - 1.5) * spacingX;
+  const pz = (row - 0.5) * spacingZ;
+  const worldX = px + (px >= 0 ? 3 : -3);
+  const worldZ = pz + (pz >= 0 ? 4 : -4);
+  return [worldX, worldZ];
+}
+
+function createPlotLabelSprite(
+  title: string,
+  subtitle: string,
+  accentColor: string,
+  completed: boolean,
+): { sprite: THREE.Sprite; texture: THREE.CanvasTexture; material: THREE.SpriteMaterial } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 512;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Rounded card background
+  const r = 28;
+  ctx.fillStyle = 'rgba(245, 232, 208, 0.96)';
+  ctx.beginPath();
+  ctx.moveTo(r, 8);
+  ctx.lineTo(504 - r, 8);
+  ctx.quadraticCurveTo(504, 8, 504, 8 + r);
+  ctx.lineTo(504, 152 - r);
+  ctx.quadraticCurveTo(504, 152, 504 - r, 152);
+  ctx.lineTo(r, 152);
+  ctx.quadraticCurveTo(8, 152, 8, 152 - r);
+  ctx.lineTo(8, 8 + r);
+  ctx.quadraticCurveTo(8, 8, r, 8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = completed ? '#68D33B' : '#FFFFFF';
+  ctx.stroke();
+
+  // Team color dot
+  ctx.fillStyle = accentColor;
+  ctx.beginPath();
+  ctx.arc(46, 56, 16, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#FFFFFF';
+  ctx.stroke();
+
+  // Title
+  ctx.fillStyle = '#2E1065';
+  ctx.font = 'bold 34px sans-serif';
+  ctx.textBaseline = 'middle';
+  const trimmedTitle = title.length > 20 ? `${title.slice(0, 19)}…` : title;
+  ctx.fillText(trimmedTitle, 76, 56);
+
+  // Subtitle
+  ctx.fillStyle = completed ? '#15803D' : '#5B21B6';
+  ctx.font = 'bold 24px sans-serif';
+  ctx.fillText(subtitle, 34, 112);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  const material = new THREE.SpriteMaterial({
+    map: texture,
+    transparent: true,
+    depthWrite: false,
+  });
+  const sprite = new THREE.Sprite(material);
+  sprite.scale.set(6.4, 2.0, 1);
+  return { sprite, texture, material };
 }
 
 export const CityMap3D: React.FC<CityMap3DProps> = ({
@@ -57,9 +129,69 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(
     myTeamId ?? city.teams[0]?.id ?? null,
   );
+  const cameraGoalRef = useRef<{
+    pos: THREE.Vector3;
+    target: THREE.Vector3;
+    active: boolean;
+  }>({
+    pos: new THREE.Vector3(0, 26, 36),
+    target: new THREE.Vector3(0, 1, 0),
+    active: false,
+  });
 
   const selectedTeam: TeamData | undefined =
     city.teams.find((t) => t.id === selectedTeamId) ?? city.teams[0];
+
+  const focusOnTeam = (team: TeamData | undefined) => {
+    if (!team) return;
+    const [wx, wz] = getPlotWorldCenter(team.plotIndex);
+    const maxY = team.blocks.reduce(
+      (acc, b) => (b.onPlot ? Math.max(acc, b.position[1]) : acc),
+      1.2,
+    );
+    cameraGoalRef.current = {
+      target: new THREE.Vector3(wx, Math.min(4.5, maxY * 0.5 + 0.8), wz),
+      pos: new THREE.Vector3(wx + 9.5, 9.2 + Math.min(4, maxY * 0.4), wz + 12.5),
+      active: true,
+    };
+  };
+
+  const resetCityOverview = () => {
+    if (city.teams.length === 0) {
+      cameraGoalRef.current = {
+        pos: new THREE.Vector3(0, 26, 36),
+        target: new THREE.Vector3(0, 1, 0),
+        active: true,
+      };
+      return;
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const t of city.teams) {
+      const [wx, wz] = getPlotWorldCenter(t.plotIndex);
+      minX = Math.min(minX, wx);
+      maxX = Math.max(maxX, wx);
+      minZ = Math.min(minZ, wz);
+      maxZ = Math.max(maxZ, wz);
+    }
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const span = Math.max(24, maxX - minX + 18, maxZ - minZ + 18);
+    cameraGoalRef.current = {
+      target: new THREE.Vector3(cx, 1.0, cz),
+      pos: new THREE.Vector3(cx, Math.min(42, span * 0.65), cz + Math.min(54, span * 0.85)),
+      active: true,
+    };
+  };
+
+  useEffect(() => {
+    if (selectedTeam) {
+      focusOnTeam(selectedTeam);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTeam?.id]);
 
   const completedHousesCount = city.teams.filter(
     (t) => t.completedHouse || t.blocks.filter((b) => b.onPlot).length >= 5,
@@ -228,13 +360,14 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
 
     // Team Plots & Built Houses!
     const clickablePlots: THREE.Object3D[] = [];
+    const disposableSprites: Array<{
+      texture: THREE.CanvasTexture;
+      material: THREE.SpriteMaterial;
+    }> = [];
     const totalPlotsToShow = Math.max(8, city.teams.length + 2);
 
     for (let idx = 0; idx < totalPlotsToShow; idx++) {
-      const [px, pz] = getPlotCoordinates(idx);
-      // Offset away from central plaza
-      const worldX = px + (px >= 0 ? 3 : -3);
-      const worldZ = pz + (pz >= 0 ? 4 : -4);
+      const [worldX, worldZ] = getPlotWorldCenter(idx);
 
       const team = city.teams.find((t) => t.plotIndex === idx);
       const plotGroup = new THREE.Group();
@@ -263,26 +396,44 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       border.position.y = 0.07;
       plotGroup.add(border);
 
-      // Render every team's real 3D blocks onto their city plot!
+      // Render every team's real 3D blocks (with saved scale!) onto their city plot
+      let highestY = 1.6;
       if (team) {
-        for (const blk of team.blocks) {
-          if (!blk.onPlot) continue;
+        const onPlotBlocks = team.blocks.filter((b) => b.onPlot);
+        for (const blk of onPlotBlocks) {
           const mesh = createElementMesh3D(
             blk.shapeId,
             blk.materialId,
             bank,
             blk.ownerColor,
+            blk.scale,
           );
           mesh.position.set(
             blk.position[0],
-            Math.max(0.3, blk.position[1]),
+            Math.max(0.28, blk.position[1]),
             blk.position[2],
           );
           mesh.quaternion.set(...blk.quaternion);
           mesh.userData.teamId = team.id;
           plotGroup.add(mesh);
           clickablePlots.push(mesh);
+          highestY = Math.max(highestY, blk.position[1] + 1.4);
         }
+
+        const statusLabel = team.completedHouse
+          ? `Дом сдан · ${onPlotBlocks.length} бл.`
+          : `Стройка · ${onPlotBlocks.length} бл. · ${team.score} очк.`;
+        const label = createPlotLabelSprite(
+          team.name,
+          statusLabel,
+          team.color,
+          Boolean(team.completedHouse),
+        );
+        label.sprite.position.set(0, Math.min(10.5, highestY + 1.4), 0);
+        label.sprite.userData.teamId = team.id;
+        plotGroup.add(label.sprite);
+        clickablePlots.push(label.sprite);
+        disposableSprites.push({ texture: label.texture, material: label.material });
       }
 
       scene.add(plotGroup);
@@ -349,10 +500,29 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       frameId = window.setTimeout(poll, 5);
     }
 
+    const onControlsStart = () => {
+      cameraGoalRef.current.active = false;
+    };
+    controls.addEventListener('start', onControlsStart);
+
     const tick = () => {
       if (disposed) return;
       const dt = Math.min(0.05, clock.getDelta());
       monument.rotation.y += dt * 0.7;
+
+      const goal = cameraGoalRef.current;
+      if (goal.active) {
+        const alpha = 1 - Math.exp(-dt * 5.2);
+        camera.position.lerp(goal.pos, alpha);
+        controls.target.lerp(goal.target, alpha);
+        if (
+          camera.position.distanceToSquared(goal.pos) < 0.04 &&
+          controls.target.distanceToSquared(goal.target) < 0.02
+        ) {
+          goal.active = false;
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
 
@@ -367,10 +537,15 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      controls.removeEventListener('start', onControlsStart);
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
+      for (const s of disposableSprites) {
+        s.texture.dispose();
+        s.material.dispose();
+      }
       bank.dispose();
       envTex.dispose();
       stripeMat.dispose();
@@ -459,6 +634,14 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
           </div>
 
           <button
+            onClick={resetCityOverview}
+            className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white text-[#2E1065] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
+          >
+            <Compass className="w-4 h-4 text-[#7548E8]" />
+            <span>Обзор всего города</span>
+          </button>
+
+          <button
             onClick={onOpenTeams}
             className="h-10 px-3.5 rounded-2xl bg-[#FFB83D] border-2 border-white text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_#C97C10] cursor-pointer"
           >
@@ -491,65 +674,104 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
             </button>
           </div>
         )}
-        {selectedTeam && (
-          <div className="max-w-xl w-full bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-4 shadow-[0_6px_0_rgba(117,72,232,0.22)] flex flex-wrap items-center justify-between gap-3 pointer-events-auto">
-            <div className="flex items-center gap-3 min-w-0">
-              <span
-                className="w-5 h-5 rounded-full shrink-0 border-2 border-white shadow-xs"
-                style={{ backgroundColor: selectedTeam.color }}
-              />
-              <div className="min-w-0">
-                <div className="font-display font-black text-base text-[#2E1065] truncate">
-                  {selectedTeam.name}
+        {selectedTeam && (() => {
+          const captainMember = selectedTeam.members.find(
+            (m) => m.id === selectedTeam.captainId || m.role === 'captain',
+          );
+          return (
+            <div className="max-w-2xl w-full bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-4 shadow-[0_6px_0_rgba(117,72,232,0.22)] space-y-2.5 pointer-events-auto">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                  <span
+                    className="w-5 h-5 rounded-full shrink-0 border-2 border-white shadow-xs"
+                    style={{ backgroundColor: selectedTeam.color }}
+                  />
+                  <div className="min-w-0">
+                    <div className="font-display font-black text-base text-[#2E1065] flex flex-wrap items-center gap-2">
+                      <span className="truncate">{selectedTeam.name}</span>
+                      {selectedTeam.completedHouse && (
+                        <span className="px-2 py-0.5 rounded-full bg-[#B7F542] text-[#2E1065] text-[10px] font-black">
+                          Дом сдан
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-semibold text-slate-600 tabular-nums">
+                      Участок #{selectedTeam.plotIndex + 1} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · Ур. {selectedTeam.level}
+                    </div>
+                  </div>
                 </div>
-                <div className="text-xs font-semibold text-slate-600 tabular-nums">
-                  Участок #{selectedTeam.plotIndex + 1} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · Ур. {selectedTeam.level}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => focusOnTeam(selectedTeam)}
+                    title="Приблизить камеру к дому"
+                    className="px-2.5 py-2 rounded-xl bg-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer"
+                  >
+                    <Compass className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">Фокус</span>
+                  </button>
+                  <button
+                    onClick={() => onLikeTeam(selectedTeam.id)}
+                    className={`px-3 py-2 rounded-xl font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
+                      selectedTeam.likes.includes(player.id)
+                        ? 'bg-[#D95B4D] text-white'
+                        : 'bg-white text-[#D95B4D]'
+                    }`}
+                  >
+                    <Heart className="w-3.5 h-3.5" />
+                    <span>{selectedTeam.likes.length}</span>
+                  </button>
+                  <button
+                    onClick={() => onVoteTeam(selectedTeam.id)}
+                    className={`px-3 py-2 rounded-xl font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
+                      selectedTeam.votes.includes(player.id)
+                        ? 'bg-[#7548E8] text-white'
+                        : 'bg-white text-[#7548E8]'
+                    }`}
+                  >
+                    <ThumbsUp className="w-3.5 h-3.5" />
+                    <span>{selectedTeam.votes.length}</span>
+                  </button>
+                  <button
+                    onClick={() => onVisitTeam(selectedTeam.id)}
+                    className="px-4 py-2 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {selectedTeam.id === myTeamId ? (
+                      <>
+                        <Hammer className="w-3.5 h-3.5" />
+                        <span>Строить!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Посетить дом</span>
+                      </>
+                    )}
+                  </button>
                 </div>
               </div>
-            </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                onClick={() => onLikeTeam(selectedTeam.id)}
-                className={`px-3 py-2 rounded-xl font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
-                  selectedTeam.likes.includes(player.id)
-                    ? 'bg-[#D95B4D] text-white'
-                    : 'bg-white text-[#D95B4D]'
-                }`}
-              >
-                <Heart className="w-3.5 h-3.5" />
-                <span>{selectedTeam.likes.length}</span>
-              </button>
-              <button
-                onClick={() => onVoteTeam(selectedTeam.id)}
-                className={`px-3 py-2 rounded-xl font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
-                  selectedTeam.votes.includes(player.id)
-                    ? 'bg-[#7548E8] text-white'
-                    : 'bg-white text-[#7548E8]'
-                }`}
-              >
-                <ThumbsUp className="w-3.5 h-3.5" />
-                <span>{selectedTeam.votes.length}</span>
-              </button>
-              <button
-                onClick={() => onVisitTeam(selectedTeam.id)}
-                className="px-4 py-2 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] flex items-center gap-1.5 cursor-pointer"
-              >
-                {selectedTeam.id === myTeamId ? (
-                  <>
-                    <Hammer className="w-3.5 h-3.5" />
-                    <span>Строить!</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye className="w-3.5 h-3.5" />
-                    <span>Посетить дом</span>
-                  </>
-                )}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#7548E8]/10 text-[11px]">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFB83D]/30 text-[#7C4700] font-black">
+                  <Crown className="w-3 h-3" />
+                  <span>Капитан: {captainMember?.name ?? '—'}</span>
+                </span>
+                {selectedTeam.members
+                  .filter((m) => m.id !== selectedTeam.captainId && m.role !== 'captain')
+                  .slice(0, 4)
+                  .map((m) => (
+                    <span
+                      key={m.id}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/80 text-slate-700 font-bold"
+                    >
+                      {m.role === 'helper' && <Shield className="w-3 h-3 text-[#0E7490]" />}
+                      <span>{m.name}</span>
+                    </span>
+                  ))}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* Quick Team Plots Strip */}
         <div className="max-w-3xl w-full flex items-center gap-2 overflow-x-auto thin-scroll pb-1 pointer-events-auto justify-center">

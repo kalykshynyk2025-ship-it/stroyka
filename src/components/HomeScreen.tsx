@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Award,
   CheckCircle2,
+  Crown,
   Eye,
   EyeOff,
   History,
@@ -403,11 +404,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   style={{ backgroundColor: myTeam.color }}
                 />
                 <div className="text-left">
-                  <div className="font-display text-xs font-black text-[#2E1065] leading-tight">
-                    {myTeam.name}
+                  <div className="font-display text-xs font-black text-[#2E1065] leading-tight flex items-center gap-1.5">
+                    <span>{myTeam.name}</span>
+                    {profile && myTeam.captainId === profile.id ? (
+                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full bg-[#FFB83D] text-[#3B1805] text-[9px] font-black">
+                        <Crown className="w-2.5 h-2.5" />
+                        <span>КАПИТАН</span>
+                      </span>
+                    ) : (
+                      <span className="px-1.5 py-0.5 rounded-full bg-white text-[#7548E8] text-[9px] font-extrabold">
+                        УЧАСТНИК
+                      </span>
+                    )}
                   </div>
                   <div className="text-[10px] font-bold text-[#7548E8]">
-                    Участок #{myTeam.plotIndex + 1} · {myTeam.members.length} уч.
+                    Участок #{myTeam.plotIndex + 1} · {myTeam.members.length} уч. · {myTeam.blocks.filter((b) => b.onPlot).length} бл.
                   </div>
                 </div>
               </button>

@@ -55,7 +55,7 @@
         "completedHouse": { "type": "boolean" },
         "buildMode": { "type": "string", "enum": ["turn_based", "free"] },
         "currentTurnPlayerId": { "type": "string", "maxLength": 128 },
-        "blueprintId": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "blueprintId": { "type": "string", "minLength": 1, "maxLength": 80 },
         "materials": { "type": "object" },
         "slingshotSlots": { "type": "array" },
         "timer": { "type": "object" },
@@ -134,6 +134,7 @@
         "materialId": { "type": "string", "minLength": 1, "maxLength": 24 },
         "position": { "type": "array" },
         "quaternion": { "type": "array" },
+        "scale": { "type": "array" },
         "velocity": { "type": "array" },
         "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
         "ownerName": { "type": "string", "minLength": 2, "maxLength": 24 },
@@ -148,6 +149,26 @@
         "updatedAt": { "type": "object" }
       },
       "required": ["id", "teamId", "shapeId", "materialId", "position", "quaternion", "ownerId", "ownerName", "ownerColor", "settled", "onPlot", "createdAt", "updatedAt"]
+    },
+    "CustomBlueprint": {
+      "title": "CustomBlueprint",
+      "description": "Custom team-designed 3D house blueprint with slots, materials, dimensions, and stages.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 48 },
+        "description": { "type": "string", "maxLength": 200 },
+        "difficulty": { "type": "string", "maxLength": 48 },
+        "floors": { "type": "number" },
+        "footprint": { "type": "string", "maxLength": 32 },
+        "slots": { "type": "array" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdByName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "teamId", "name", "floors", "slots", "createdBy", "createdByName", "createdAt", "updatedAt"]
     },
     "ScoreLog": {
       "title": "ScoreLog",
@@ -223,6 +244,10 @@
     "/teams/{teamId}/blocks/{blockId}": {
       "schema": { "$ref": "#/entities/PlacedBlock" },
       "description": "3D physics blocks placed on the team construction plot."
+    },
+    "/teams/{teamId}/customBlueprints/{blueprintId}": {
+      "schema": { "$ref": "#/entities/CustomBlueprint" },
+      "description": "Team-created custom 3D house blueprints."
     },
     "/teams/{teamId}/scoreLogs/{logId}": {
       "schema": { "$ref": "#/entities/ScoreLog" },
