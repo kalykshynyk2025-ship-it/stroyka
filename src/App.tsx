@@ -257,6 +257,9 @@ export default function App() {
         incomingInvites={citySync.incomingInvites}
         onRegisterEmail={citySync.registerWithEmail}
         onLoginEmail={citySync.loginWithEmail}
+        onSendPasswordReset={citySync.sendPasswordReset}
+        onResendVerification={citySync.resendVerificationEmail}
+        onRefreshVerification={citySync.refreshEmailVerification}
         onLoginGoogle={citySync.loginWithGoogle}
         onCompleteGoogleProfile={citySync.completeGoogleProfile}
         onLogout={citySync.logout}

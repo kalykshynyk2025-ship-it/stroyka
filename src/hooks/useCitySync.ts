@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  browserLocalPersistence,
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   sendEmailVerification,
+  sendPasswordResetEmail,
+  setPersistence,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
+  updateProfile as updateAuthProfile,
   type User,
 } from 'firebase/auth';
 import {
@@ -13,6 +19,7 @@ import {
   collectionGroup,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
   onSnapshot,
@@ -69,23 +76,32 @@ export function mapAuthErrorMessage(err: unknown): string {
   const code = (err as { code?: string })?.code ?? '';
   switch (code) {
     case 'auth/email-already-in-use':
-      return 'Этот email уже зарегистрирован. Попробуйте войти.';
+      return 'Этот Email уже зарегистрирован. Переключитесь на вкладку «Вход» или восстановите пароль.';
     case 'auth/invalid-email':
-      return 'Некорректный формат email.';
+      return 'Некорректный формат Email.';
     case 'auth/weak-password':
       return 'Пароль слишком короткий (минимум 6 символов).';
     case 'auth/invalid-credential':
     case 'auth/wrong-password':
     case 'auth/user-not-found':
-      return 'Неверный email или пароль.';
+      return 'Неверный Email или пароль.';
+    case 'auth/user-disabled':
+      return 'Этот аккаунт отключён администратором.';
+    case 'auth/too-many-requests':
+      return 'Слишком много попыток. Подождите пару минут и попробуйте снова.';
+    case 'auth/network-request-failed':
+      return 'Нет соединения с сервером Firebase. Проверьте интернет и повторите.';
     case 'auth/operation-not-allowed':
-      return 'Вход по Email/паролю не включён в Firebase Console (Authentication → Sign-in method). Включите его или войдите через Google.';
+      return 'Вход по Email/паролю сейчас отключён в Firebase Console (Authentication → Sign-in method → Email/Password). Включите его в консоли Firebase.';
     case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
       return 'Окно входа Google было закрыто.';
     case 'auth/popup-blocked':
-      return 'Браузер заблокировал всплывающее окно Google. Разрешите pop-up и повторите.';
+      return 'Браузер заблокировал всплывающее окно Google. Разрешите всплывающие окна и повторите.';
+    case 'auth/operation-not-supported-in-this-environment':
+      return 'Вход через всплывающее окно не поддерживается в текущем браузере.';
     case 'auth/unauthorized-domain':
-      return 'Домен сайта не добавлен в Firebase Auth (Authorized domains). Добавьте домен в настройках Firebase.';
+      return 'Домен сайта не добавлен в Firebase Auth (Authentication → Settings → Authorized domains).';
     default:
       return err instanceof Error ? err.message : 'Ошибка авторизации';
   }
@@ -128,10 +144,19 @@ export function useCitySync({
   const profileRef = useRef(profile);
   profileRef.current = profile;
 
+  const creatingProfileUidRef = useRef<string | null>(null);
   const prevBlockIdsRef = useRef<Record<string, Set<string>>>({});
 
-  // 1. Firebase Auth Listener
+  // 1. Firebase Auth Listener + Persistence + Mobile Redirect Result
   useEffect(() => {
+    void setPersistence(auth, browserLocalPersistence).catch(() => {});
+    void getRedirectResult(auth).catch((err) => {
+      const code = (err as { code?: string })?.code ?? '';
+      if (code && code !== 'auth/no-auth-event') {
+        setAuthError(mapAuthErrorMessage(err));
+      }
+    });
+
     const unsub = onAuthStateChanged(auth, (user) => {
       setAuthUser(user);
       setAuthReady(true);
@@ -161,13 +186,19 @@ export function useCitySync({
       (snap) => {
         if (!snap.exists()) {
           setProfile(null);
-          setNeedsProfileSetup(true);
+          // Avoid flashing profile-setup modal while registerWithEmail is writing the initial profile batch
+          if (
+            creatingProfileUidRef.current !== 'pending' &&
+            creatingProfileUidRef.current !== authUser.uid
+          ) {
+            setNeedsProfileSetup(true);
+          }
           return;
         }
         const d = snap.data();
         setProfile({
           id: authUser.uid,
-          name: String(d.displayName || 'Строитель'),
+          name: String(d.displayName || authUser.displayName || 'Строитель'),
           email: String(d.email || authUser.email || ''),
           age: Number(d.age) || 18,
           avatarId: String(d.avatarId || 'architect'),
@@ -566,16 +597,52 @@ export function useCitySync({
     uid: string,
     params: { displayName: string; email: string; age: number; avatarId: string; color: string },
   ) => {
+    const userRef = doc(db, 'users', uid);
+    const pubRef = doc(db, 'publicPlayers', uid);
+
+    let existingUserSnap;
+    let existingPubSnap;
+    try {
+      [existingUserSnap, existingPubSnap] = await Promise.all([getDoc(userRef), getDoc(pubRef)]);
+    } catch (err) {
+      handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+    }
+
+    // Never recreate existing profile or re-grant the 100-point starter bonus on repeat sign-in
+    if (existingUserSnap.exists()) {
+      if (!existingPubSnap.exists()) {
+        const d = existingUserSnap.data();
+        try {
+          await setDoc(pubRef, {
+            uid,
+            displayName: String(d.displayName || 'Строитель'),
+            avatarId: String(d.avatarId || 'architect'),
+            color: String(d.color || '#7548E8'),
+            points: Number(d.points ?? 100),
+            teamId: null,
+            online: true,
+            lastSeenAt: serverTimestamp(),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `publicPlayers/${uid}`);
+        }
+      }
+      return false;
+    }
+
     const cleanName = sanitizeText(params.displayName, 24);
+    const finalName = cleanName.length >= 2 ? cleanName : 'Строитель';
     const cleanEmail = sanitizeText(params.email, 120);
     const safeAge = Math.max(6, Math.min(120, Math.round(Number(params.age) || 18)));
     const safeAvatar = AVATARS.some((a) => a.id === params.avatarId) ? params.avatarId : 'architect';
     const safeColor = PLAYER_COLORS.includes(params.color) ? params.color : PLAYER_COLORS[0];
 
     const batch = writeBatch(db);
-    batch.set(doc(db, 'users', uid), {
+    batch.set(userRef, {
       uid,
-      displayName: cleanName.length >= 2 ? cleanName : 'Строитель',
+      displayName: finalName,
       email: cleanEmail.length >= 3 ? cleanEmail : `${uid}@stroyka.local`,
       age: safeAge,
       avatarId: safeAvatar,
@@ -587,20 +654,23 @@ export function useCitySync({
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-    batch.set(doc(db, 'publicPlayers', uid), {
-      uid,
-      displayName: cleanName.length >= 2 ? cleanName : 'Строитель',
-      avatarId: safeAvatar,
-      color: safeColor,
-      points: 100,
-      teamId: null,
-      online: true,
-      lastSeenAt: serverTimestamp(),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    if (!existingPubSnap.exists()) {
+      batch.set(pubRef, {
+        uid,
+        displayName: finalName,
+        avatarId: safeAvatar,
+        color: safeColor,
+        points: 100,
+        teamId: null,
+        online: true,
+        lastSeenAt: serverTimestamp(),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
     try {
       await batch.commit();
+      return true;
     } catch (err) {
       handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
     }
@@ -614,29 +684,55 @@ export function useCitySync({
       password: string;
       avatarId: string;
       color: string;
-    }) => {
+    }): Promise<{ verificationSent: boolean }> => {
       setAuthBusy(true);
       setAuthError('');
+      creatingProfileUidRef.current = 'pending';
       try {
         const cleanName = sanitizeText(params.displayName, 24);
-        if (cleanName.length < 2) throw new Error('Имя должно содержать минимум 2 символа.');
+        if (cleanName.length < 2) {
+          throw new Error('Никнейм должен содержать минимум 2 символа.');
+        }
         const ageNum = Number(params.age);
         if (!Number.isFinite(ageNum) || ageNum < 6 || ageNum > 120) {
           throw new Error('Укажите возраст от 6 до 120 лет.');
         }
-        const cred = await createUserWithEmailAndPassword(auth, params.email.trim(), params.password);
-        await sendEmailVerification(cred.user).catch(() => {});
+        const trimmedEmail = params.email.trim();
+        if (!trimmedEmail || !trimmedEmail.includes('@')) {
+          throw new Error('Укажите корректный Email.');
+        }
+        if (params.password.length < 6) {
+          throw new Error('Пароль должен содержать минимум 6 символов.');
+        }
+
+        const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, params.password);
+        creatingProfileUidRef.current = cred.user.uid;
+
+        await updateAuthProfile(cred.user, { displayName: cleanName }).catch(() => {});
+
         await createAccountRecords(cred.user.uid, {
           displayName: cleanName,
-          email: params.email.trim(),
+          email: cred.user.email || trimmedEmail,
           age: ageNum,
           avatarId: params.avatarId,
           color: params.color,
         });
+
+        let verificationSent = false;
+        try {
+          await sendEmailVerification(cred.user);
+          verificationSent = true;
+        } catch {
+          verificationSent = false;
+        }
+
+        setNeedsProfileSetup(false);
+        return { verificationSent };
       } catch (err) {
         setAuthError(mapAuthErrorMessage(err));
         throw err;
       } finally {
+        creatingProfileUidRef.current = null;
         setAuthBusy(false);
       }
     },
@@ -647,10 +743,61 @@ export function useCitySync({
     setAuthBusy(true);
     setAuthError('');
     try {
-      await signInWithEmailAndPassword(auth, email.trim(), password);
+      const trimmedEmail = email.trim();
+      if (!trimmedEmail) throw new Error('Введите Email.');
+      if (!password) throw new Error('Введите пароль.');
+      await signInWithEmailAndPassword(auth, trimmedEmail, password);
     } catch (err) {
       setAuthError(mapAuthErrorMessage(err));
       throw err;
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const sendPasswordReset = useCallback(async (email: string) => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const trimmedEmail = email.trim();
+      if (!trimmedEmail || !trimmedEmail.includes('@')) {
+        throw new Error('Укажите корректный Email для сброса пароля.');
+      }
+      await sendPasswordResetEmail(auth, trimmedEmail);
+    } catch (err) {
+      setAuthError(mapAuthErrorMessage(err));
+      throw err;
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const resendVerificationEmail = useCallback(async () => {
+    if (!auth.currentUser) return;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      await sendEmailVerification(auth.currentUser);
+    } catch (err) {
+      setAuthError(mapAuthErrorMessage(err));
+      throw err;
+    } finally {
+      setAuthBusy(false);
+    }
+  }, []);
+
+  const refreshEmailVerification = useCallback(async (): Promise<boolean> => {
+    if (!auth.currentUser) return false;
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      await auth.currentUser.reload();
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setProfile((prev) => (prev ? { ...prev, emailVerified: verified } : prev));
+      return verified;
+    } catch (err) {
+      setAuthError(mapAuthErrorMessage(err));
+      return false;
     } finally {
       setAuthBusy(false);
     }
@@ -662,6 +809,15 @@ export function useCitySync({
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const code = (err as { code?: string })?.code ?? '';
+      const isTopLevelWindow = typeof window !== 'undefined' && window.self === window.top;
+      if (
+        isTopLevelWindow &&
+        (code === 'auth/popup-blocked' || code === 'auth/operation-not-supported-in-this-environment')
+      ) {
+        await signInWithRedirect(auth, googleProvider);
+        return;
+      }
       setAuthError(mapAuthErrorMessage(err));
       throw err;
     } finally {
@@ -675,7 +831,21 @@ export function useCitySync({
       setAuthBusy(true);
       setAuthError('');
       try {
-        await createAccountRecords(auth.currentUser.uid, params);
+        const cleanName = sanitizeText(params.displayName, 24);
+        if (cleanName.length < 2) {
+          throw new Error('Никнейм должен содержать минимум 2 символа.');
+        }
+        const ageNum = Number(params.age);
+        if (!Number.isFinite(ageNum) || ageNum < 6 || ageNum > 120) {
+          throw new Error('Укажите возраст от 6 до 120 лет.');
+        }
+        await updateAuthProfile(auth.currentUser, { displayName: cleanName }).catch(() => {});
+        await createAccountRecords(auth.currentUser.uid, {
+          ...params,
+          displayName: cleanName,
+          email: auth.currentUser.email || params.email,
+          age: ageNum,
+        });
         setNeedsProfileSetup(false);
       } catch (err) {
         setAuthError(mapAuthErrorMessage(err));
@@ -702,27 +872,32 @@ export function useCitySync({
     const cur = profileRef.current;
     if (!cur) return;
     const displayName = sanitizeText(next.name ?? cur.name, 24);
+    const finalName = displayName.length >= 2 ? displayName : cur.name;
     const age = Math.max(6, Math.min(120, Math.round(Number(next.age ?? cur.age))));
     const avatarId = next.avatarId ?? cur.avatarId;
     const color = next.color ?? cur.color;
 
+    if (auth.currentUser && finalName !== cur.name) {
+      void updateAuthProfile(auth.currentUser, { displayName: finalName }).catch(() => {});
+    }
+
     const batch = writeBatch(db);
     batch.update(doc(db, 'users', cur.id), {
-      displayName: displayName.length >= 2 ? displayName : cur.name,
+      displayName: finalName,
       age,
       avatarId,
       color,
       updatedAt: serverTimestamp(),
     });
     batch.update(doc(db, 'publicPlayers', cur.id), {
-      displayName: displayName.length >= 2 ? displayName : cur.name,
+      displayName: finalName,
       avatarId,
       color,
       updatedAt: serverTimestamp(),
     });
     if (myTeamIdFromMembers) {
       batch.update(doc(db, 'teams', myTeamIdFromMembers, 'members', cur.id), {
-        name: displayName.length >= 2 ? displayName : cur.name,
+        name: finalName,
         avatarId,
         color,
         updatedAt: serverTimestamp(),
@@ -1913,6 +2088,9 @@ export function useCitySync({
     incomingInvites,
     registerWithEmail,
     loginWithEmail,
+    sendPasswordReset,
+    resendVerificationEmail,
+    refreshEmailVerification,
     loginWithGoogle,
     completeGoogleProfile,
     logout,

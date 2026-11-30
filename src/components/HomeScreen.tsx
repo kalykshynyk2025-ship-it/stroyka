@@ -1,13 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Award,
-  Check,
+  CheckCircle2,
+  Eye,
+  EyeOff,
   History,
+  KeyRound,
   Layers,
   LogIn,
   LogOut,
   Mail,
   Music,
+  RefreshCw,
   Settings,
   ShieldCheck,
   User,
@@ -60,8 +65,11 @@ interface HomeScreenProps {
     password: string;
     avatarId: string;
     color: string;
-  }) => Promise<void>;
+  }) => Promise<{ verificationSent: boolean }>;
   onLoginEmail: (email: string, password: string) => Promise<void>;
+  onSendPasswordReset: (email: string) => Promise<void>;
+  onResendVerification: () => Promise<void>;
+  onRefreshVerification: () => Promise<boolean>;
   onLoginGoogle: () => Promise<void>;
   onCompleteGoogleProfile: (params: {
     displayName: string;
@@ -104,6 +112,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   incomingInvites,
   onRegisterEmail,
   onLoginEmail,
+  onSendPasswordReset,
+  onResendVerification,
+  onRefreshVerification,
   onLoginGoogle,
   onCompleteGoogleProfile,
   onLogout,
@@ -118,7 +129,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   authNameHint = '',
 }) => {
   const [modal, setModal] = useState<ModalKind>(null);
-  const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
+  const [authTab, setAuthTab] = useState<'register' | 'login' | 'reset'>('register');
   const [toastMsg, setToastMsg] = useState('');
 
   // Auth form fields
@@ -126,11 +137,17 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [regEmail, setRegEmail] = useState('');
   const [regAge, setRegAge] = useState('18');
   const [regPassword, setRegPassword] = useState('');
+  const [showRegPass, setShowRegPass] = useState(false);
   const [regAvatar, setRegAvatar] = useState('architect');
   const [regColor, setRegColor] = useState(PLAYER_COLORS[0]);
 
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [showLoginPass, setShowLoginPass] = useState(false);
+
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetSentMessage, setResetSentMessage] = useState('');
+  const [verificationNotice, setVerificationNotice] = useState('');
 
   // Profile edit state
   const [editName, setEditName] = useState('');
@@ -191,7 +208,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await onRegisterEmail({
+      const res = await onRegisterEmail({
         displayName: regName,
         email: regEmail,
         age: Number(regAge),
@@ -201,7 +218,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       });
       setModal(null);
       soundEngine.playChime();
-      showToast('Аккаунт создан! Вам начислено 100 стартовых баллов.');
+      showToast(
+        res.verificationSent
+          ? 'Аккаунт создан (+100 баллов)! Письмо для подтверждения отправлено на ваш Email.'
+          : 'Аккаунт создан (+100 баллов)!',
+      );
     } catch {
       // handled in authError
     }
@@ -214,6 +235,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       setModal(null);
       soundEngine.playPlace(true);
       showToast('С возвращением в стройку!');
+    } catch {
+      // handled in authError
+    }
+  };
+
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetSentMessage('');
+    try {
+      await onSendPasswordReset(resetEmail);
+      setResetSentMessage(
+        `Письмо для сброса пароля отправлено на ${resetEmail.trim()}. Проверьте «Входящие» и «Спам».`,
+      );
     } catch {
       // handled in authError
     }
@@ -614,93 +648,201 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
       {/* AUTH OR GOOGLE PROFILE SETUP MODAL */}
       {(modal === 'auth' || needsProfileSetup) && (
-        <div className="fixed inset-0 z-50 bg-[#1B1038]/65 flex items-center justify-center p-4 overflow-y-auto">
+        <div className="fixed inset-0 z-50 bg-[#1B1038]/65 flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden my-auto">
-            <div className="bg-[#7548E8] px-6 py-4 flex items-center justify-between text-white">
+            <div className="bg-[#7548E8] px-5 sm:px-6 py-4 flex items-center justify-between text-white">
               <div>
-                <h2 className="font-display text-xl font-black">
-                  {needsProfileSetup ? 'Завершите профиль строителя' : 'Аккаунт игрока «Стройка»'}
+                <h2 className="font-display text-lg sm:text-xl font-black">
+                  {needsProfileSetup
+                    ? 'Завершите профиль строителя'
+                    : authTab === 'reset'
+                      ? 'Восстановление пароля'
+                      : 'Аккаунт игрока «Стройка»'}
                 </h2>
                 <p className="text-xs text-white/85">
-                  Новые игроки начинают со 100 баллами
+                  Новые игроки получают 100 стартовых баллов один раз при создании аккаунта
                 </p>
               </div>
               {!needsProfileSetup && (
                 <button
+                  type="button"
                   onClick={() => setModal(null)}
-                  className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center cursor-pointer"
+                  className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               )}
             </div>
 
-            <div className="p-6 space-y-4 max-h-[78vh] overflow-y-auto thin-scroll">
+            <div className="p-5 sm:p-6 space-y-4 max-h-[82dvh] overflow-y-auto thin-scroll">
               {authError && (
-                <div className="p-3 rounded-2xl bg-rose-100 border border-rose-300 text-xs font-bold text-rose-800">
+                <div className="p-3 rounded-2xl bg-rose-100 border border-rose-300 text-xs font-bold text-rose-800 leading-relaxed">
                   {authError}
                 </div>
               )}
 
               {needsProfileSetup ? (
                 <form onSubmit={handleCompleteGoogleSubmit} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                      Имя или никнейм (от 2 символов)
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={2}
-                      maxLength={24}
-                      value={regName}
-                      onChange={(e) => setRegName(e.target.value)}
-                      placeholder="Например: Максим"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-sm"
-                    />
+                  {regEmail && (
+                    <div className="px-3 py-2 rounded-xl bg-white/75 border border-[#7548E8]/15 text-xs font-bold text-[#7548E8] truncate">
+                      Аккаунт: {regEmail}
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2">
+                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                        Никнейм (от 2 симв.)
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        minLength={2}
+                        maxLength={24}
+                        autoComplete="nickname"
+                        value={regName}
+                        onChange={(e) => setRegName(e.target.value)}
+                        placeholder="Например: Максим"
+                        className="w-full px-3 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-base sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                        Возраст
+                      </label>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        required
+                        min={6}
+                        max={120}
+                        value={regAge}
+                        onChange={(e) => setRegAge(e.target.value)}
+                        className="w-full px-3 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-base sm:text-sm"
+                      />
+                    </div>
                   </div>
+
                   <div>
-                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                      Возраст (6–120)
-                    </label>
-                    <input
-                      type="number"
-                      required
-                      min={6}
-                      max={120}
-                      value={regAge}
-                      onChange={(e) => setRegAge(e.target.value)}
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-sm"
-                    />
+                    <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
+                      Аватар и цвет блоков
+                    </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap gap-1">
+                        {AVATARS.map((av) => (
+                          <button
+                            type="button"
+                            key={av.id}
+                            onClick={() => setRegAvatar(av.id)}
+                            className={`p-1 rounded-xl border-2 cursor-pointer ${
+                              regAvatar === av.id ? 'border-[#7548E8] bg-white' : 'border-transparent'
+                            }`}
+                          >
+                            <PlayerAvatar avatarId={av.id} color={regColor} size={28} />
+                          </button>
+                        ))}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {PLAYER_COLORS.map((c) => (
+                          <button
+                            type="button"
+                            key={c}
+                            onClick={() => setRegColor(c)}
+                            className={`w-6 h-6 rounded-full cursor-pointer ${
+                              regColor === c ? 'ring-2 ring-[#7548E8] ring-offset-1' : ''
+                            }`}
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                    </div>
                   </div>
+
                   <button
                     type="submit"
                     disabled={authBusy}
-                    className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                    className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
                   >
                     {authBusy ? 'Сохранение...' : 'Начать игру (+100 баллов)'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={async () => {
+                      await onLogout();
+                      onClearAuthError();
+                    }}
+                    className="w-full py-2 rounded-xl text-xs font-extrabold text-slate-600 hover:text-[#7548E8] cursor-pointer"
+                  >
+                    Выйти и выбрать другой аккаунт
+                  </button>
+                </form>
+              ) : authTab === 'reset' ? (
+                <form onSubmit={handleResetPasswordSubmit} className="space-y-3">
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    Укажите Email, который вы использовали при регистрации. Мы отправим ссылку для установки нового пароля.
+                  </p>
+                  <div>
+                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                      Email
+                    </label>
+                    <input
+                      type="email"
+                      required
+                      autoComplete="email"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      placeholder="name@example.com"
+                      className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                    />
+                  </div>
+                  {resetSentMessage && (
+                    <div className="p-3 rounded-2xl bg-emerald-100 border border-emerald-300 text-xs font-bold text-emerald-800">
+                      {resetSentMessage}
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <KeyRound className="w-4 h-4" />
+                    <span>{authBusy ? 'Отправка...' : 'Отправить письмо для сброса'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearAuthError();
+                      setResetSentMessage('');
+                      setAuthTab('login');
+                    }}
+                    className="w-full py-2 text-xs font-extrabold text-[#7548E8] hover:underline cursor-pointer"
+                  >
+                    ← Вернуться ко входу
                   </button>
                 </form>
               ) : (
                 <>
                   <div className="flex gap-1.5 bg-white/80 p-1 rounded-2xl">
                     <button
+                      type="button"
                       onClick={() => {
                         onClearAuthError();
                         setAuthTab('register');
                       }}
-                      className={`flex-1 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                      className={`flex-1 min-h-[38px] py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
                         authTab === 'register' ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
                       }`}
                     >
                       Регистрация
                     </button>
                     <button
+                      type="button"
                       onClick={() => {
                         onClearAuthError();
                         setAuthTab('login');
                       }}
-                      className={`flex-1 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                      className={`flex-1 min-h-[38px] py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
                         authTab === 'login' ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
                       }`}
                     >
@@ -720,10 +862,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                             required
                             minLength={2}
                             maxLength={24}
+                            autoComplete="nickname"
                             value={regName}
                             onChange={(e) => setRegName(e.target.value)}
                             placeholder="Иван"
-                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                           />
                         </div>
                         <div>
@@ -732,12 +875,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           </label>
                           <input
                             type="number"
+                            inputMode="numeric"
                             required
                             min={6}
                             max={120}
                             value={regAge}
                             onChange={(e) => setRegAge(e.target.value)}
-                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                           />
                         </div>
                       </div>
@@ -748,31 +892,43 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <input
                           type="email"
                           required
+                          autoComplete="email"
                           value={regEmail}
                           onChange={(e) => setRegEmail(e.target.value)}
                           placeholder="name@example.com"
-                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                         />
                       </div>
                       <div>
                         <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
                           Пароль (мин. 6 символов)
                         </label>
-                        <input
-                          type="password"
-                          required
-                          minLength={6}
-                          value={regPassword}
-                          onChange={(e) => setRegPassword(e.target.value)}
-                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
-                        />
+                        <div className="relative">
+                          <input
+                            type={showRegPass ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            autoComplete="new-password"
+                            value={regPassword}
+                            onChange={(e) => setRegPassword(e.target.value)}
+                            className="w-full pl-3 pr-10 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRegPass((v) => !v)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#7548E8] cursor-pointer"
+                            aria-label="Показать пароль"
+                          >
+                            {showRegPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
                       <div>
                         <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
                           Аватар и цвет блоков
                         </span>
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex gap-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap gap-1">
                             {AVATARS.map((av) => (
                               <button
                                 type="button"
@@ -786,14 +942,14 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                               </button>
                             ))}
                           </div>
-                          <div className="flex gap-1">
-                            {PLAYER_COLORS.slice(0, 4).map((c) => (
+                          <div className="flex flex-wrap gap-1.5">
+                            {PLAYER_COLORS.map((c) => (
                               <button
                                 type="button"
                                 key={c}
                                 onClick={() => setRegColor(c)}
                                 className={`w-5 h-5 rounded-full cursor-pointer ${
-                                  regColor === c ? 'ring-2 ring-[#7548E8]' : ''
+                                  regColor === c ? 'ring-2 ring-[#7548E8] ring-offset-1' : ''
                                 }`}
                                 style={{ backgroundColor: c }}
                               />
@@ -805,7 +961,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       <button
                         type="submit"
                         disabled={authBusy}
-                        className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                        className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
                       >
                         {authBusy ? 'Регистрация...' : 'Создать аккаунт (+100 баллов)'}
                       </button>
@@ -819,27 +975,54 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <input
                           type="email"
                           required
+                          autoComplete="email"
                           value={loginEmail}
                           onChange={(e) => setLoginEmail(e.target.value)}
-                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                          placeholder="name@example.com"
+                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                         />
                       </div>
                       <div>
-                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                          Пароль
-                        </label>
-                        <input
-                          type="password"
-                          required
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
-                        />
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-extrabold text-[#2E1065]">
+                            Пароль
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClearAuthError();
+                              setResetEmail(loginEmail);
+                              setResetSentMessage('');
+                              setAuthTab('reset');
+                            }}
+                            className="text-[11px] font-extrabold text-[#7548E8] hover:underline cursor-pointer"
+                          >
+                            Забыли пароль?
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type={showLoginPass ? 'text' : 'password'}
+                            required
+                            autoComplete="current-password"
+                            value={loginPassword}
+                            onChange={(e) => setLoginPassword(e.target.value)}
+                            className="w-full pl-3 pr-10 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowLoginPass((v) => !v)}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#7548E8] cursor-pointer"
+                            aria-label="Показать пароль"
+                          >
+                            {showLoginPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                          </button>
+                        </div>
                       </div>
                       <button
                         type="submit"
                         disabled={authBusy}
-                        className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                        className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
                       >
                         {authBusy ? 'Вход...' : 'Войти'}
                       </button>
@@ -863,9 +1046,27 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         // handled
                       }
                     }}
-                    className="w-full py-2.5 rounded-2xl bg-white hover:bg-slate-50 border-2 border-[#7548E8]/25 text-[#2E1065] font-display font-extrabold text-sm cursor-pointer"
+                    className="w-full min-h-[44px] py-2.5 rounded-2xl bg-white hover:bg-slate-50 border-2 border-[#7548E8]/25 text-[#2E1065] font-display font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    Войти через Google
+                    <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                      <path
+                        fill="#4285F4"
+                        d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                      />
+                      <path
+                        fill="#34A853"
+                        d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                      />
+                      <path
+                        fill="#FBBC05"
+                        d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                      />
+                      <path
+                        fill="#EA4335"
+                        d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                      />
+                    </svg>
+                    <span>Войти через Google</span>
                   </button>
                 </>
               )}
@@ -949,6 +1150,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         <div className="text-xs font-bold text-[#7548E8]">
                           {profile.email} · {profile.points} баллов
                         </div>
+                        <div className="mt-1 flex items-center gap-1.5">
+                          {profile.emailVerified ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-700">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Email подтверждён
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-amber-700">
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                              Email не подтверждён
+                            </span>
+                          )}
+                        </div>
                       </div>
                     </div>
                     <button
@@ -956,12 +1170,54 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         await onLogout();
                         setModal(null);
                       }}
-                      className="px-3 py-2 rounded-xl bg-rose-100 text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer"
+                      className="px-3 py-2 rounded-xl bg-rose-100 text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer shrink-0"
                     >
                       <LogOut className="w-3.5 h-3.5" />
                       <span>Выйти</span>
                     </button>
                   </div>
+
+                  {!profile.emailVerified && (
+                    <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 space-y-2">
+                      <p className="text-xs font-bold text-amber-900">
+                        Подтвердите ваш Email, перейдя по ссылке из письма (проверьте папку «Спам»).
+                      </p>
+                      {verificationNotice && (
+                        <p className="text-[11px] font-extrabold text-[#7548E8]">{verificationNotice}</p>
+                      )}
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={async () => {
+                            try {
+                              await onResendVerification();
+                              setVerificationNotice('Письмо отправлено повторно!');
+                            } catch {
+                              setVerificationNotice('Не удалось отправить сейчас — попробуйте чуть позже.');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-xs cursor-pointer"
+                        >
+                          Отправить письмо повторно
+                        </button>
+                        <button
+                          type="button"
+                          disabled={authBusy}
+                          onClick={async () => {
+                            const ok = await onRefreshVerification();
+                            setVerificationNotice(
+                              ok ? 'Email успешно подтверждён!' : 'Пока не подтверждён — проверьте почту.',
+                            );
+                          }}
+                          className="px-3 py-1.5 rounded-xl bg-white border border-amber-400 text-[#2E1065] font-display font-extrabold text-xs inline-flex items-center gap-1 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Я подтвердил(а)</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-3 gap-2">
                     <div className="col-span-2">
@@ -973,7 +1229,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         value={editName}
                         maxLength={24}
                         onChange={(e) => setEditName(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                       />
                     </div>
                     <div>
@@ -982,11 +1238,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       </label>
                       <input
                         type="number"
+                        inputMode="numeric"
                         min={6}
                         max={120}
                         value={editAge}
                         onChange={(e) => setEditAge(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                       />
                     </div>
                   </div>
