@@ -1,0 +1,439 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Connection health probe document
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isTeamMember(teamId) {
+      return isSignedIn() && exists(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid));
+    }
+
+    function isTeamCaptain(teamId) {
+      return isSignedIn() && get(/databases/$(database)/documents/teams/$(teamId)).data.captainId == request.auth.uid;
+    }
+
+    function isTeamHelper(teamId) {
+      return isTeamMember(teamId) && get(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid)).data.role == 'helper';
+    }
+
+    function isValidUserPrivate(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'age', 'avatarId', 'color', 'points', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 24
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.age is number && data.age >= 6 && data.age <= 120
+        && isValidId(data.avatarId) && data.avatarId.size() <= 24
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.points is number && data.points >= 0 && data.points <= 1000000
+        && (!('level' in data) || (data.level is number && data.level >= 1 && data.level <= 500))
+        && (!('xp' in data) || (data.xp is number && data.xp >= 0 && data.xp <= 10000000))
+        && data.role in ['player', 'admin']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicPlayer(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'avatarId', 'color', 'points', 'online', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'avatarId', 'color', 'points', 'teamId', 'online', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 24
+        && isValidId(data.avatarId) && data.avatarId.size() <= 24
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.points is number && data.points >= 0 && data.points <= 1000000
+        && (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() <= 64))
+        && data.online is bool
+        && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeam(data) {
+      return data.keys().hasAll(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'blueprintId', 'materials', 'slingshotSlots', 'likes', 'votes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId', 'materials', 'slingshotSlots', 'timer', 'election', 'likes', 'votes', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 32
+        && data.emblem is string && data.emblem.size() >= 1 && data.emblem.size() <= 24
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && isValidId(data.captainId)
+        && data.openJoin is bool
+        && data.plotIndex is number && data.plotIndex >= 0 && data.plotIndex <= 500
+        && data.score is number && data.score >= 0 && data.score <= 10000000
+        && data.level is number && data.level >= 1 && data.level <= 500
+        && data.completedHouse is bool
+        && data.buildMode in ['turn_based', 'free']
+        && (!('currentTurnPlayerId' in data) || data.currentTurnPlayerId == null || (data.currentTurnPlayerId is string && data.currentTurnPlayerId.size() <= 128))
+        && data.blueprintId is string && data.blueprintId.size() >= 1 && data.blueprintId.size() <= 48
+        && data.materials is map && data.materials.size() <= 30
+        && data.slingshotSlots is list && data.slingshotSlots.size() >= 4 && data.slingshotSlots.size() <= 16 && data.slingshotSlots[0] is map
+        && (!('timer' in data) || data.timer == null || data.timer is map)
+        && (!('election' in data) || data.election == null || data.election is map)
+        && data.likes is list && data.likes.size() <= 500 && (data.likes.size() == 0 || data.likes[0] is string)
+        && data.votes is list && data.votes.size() <= 500 && (data.votes.size() == 0 || data.votes[0] is string)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamMember(data) {
+      return data.keys().hasAll(['uid', 'teamId', 'name', 'avatarId', 'color', 'role', 'slingshotSlotId', 'score', 'blocksLaunched', 'blocksOnPlot', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'teamId', 'name', 'avatarId', 'color', 'role', 'slingshotSlotId', 'score', 'blocksLaunched', 'blocksOnPlot', 'accuracyHits', 'joinedAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && data.name is string && data.name.size() >= 2 && data.name.size() <= 24
+        && data.avatarId is string && data.avatarId.size() >= 1 && data.avatarId.size() <= 24
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.role in ['captain', 'helper', 'member']
+        && data.slingshotSlotId is string && data.slingshotSlotId.size() >= 1 && data.slingshotSlotId.size() <= 32
+        && data.score is number && data.score >= 0 && data.score <= 1000000
+        && data.blocksLaunched is number && data.blocksLaunched >= 0 && data.blocksLaunched <= 100000
+        && data.blocksOnPlot is number && data.blocksOnPlot >= 0 && data.blocksOnPlot <= 100000
+        && (!('accuracyHits' in data) || (data.accuracyHits is number && data.accuracyHits >= 0 && data.accuracyHits <= 100000))
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidJoinRequest(data) {
+      return data.keys().hasAll(['playerId', 'teamId', 'captainId', 'playerName', 'avatarId', 'color', 'createdAt'])
+        && data.keys().hasOnly(['playerId', 'teamId', 'captainId', 'playerName', 'avatarId', 'color', 'createdAt'])
+        && isValidId(data.playerId)
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && isValidId(data.captainId)
+        && data.playerName is string && data.playerName.size() >= 2 && data.playerName.size() <= 24
+        && data.avatarId is string && data.avatarId.size() >= 1 && data.avatarId.size() <= 24
+        && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTeamInvite(data) {
+      return data.keys().hasAll(['id', 'fromUid', 'fromName', 'toUid', 'toName', 'teamId', 'teamName', 'slingshotSlotId', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'fromUid', 'fromName', 'toUid', 'toName', 'teamId', 'teamName', 'slingshotSlotId', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.fromUid)
+        && data.fromName is string && data.fromName.size() >= 2 && data.fromName.size() <= 24
+        && isValidId(data.toUid)
+        && data.toName is string && data.toName.size() >= 2 && data.toName.size() <= 24
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && data.teamName is string && data.teamName.size() >= 2 && data.teamName.size() <= 32
+        && data.slingshotSlotId is string && data.slingshotSlotId.size() >= 1 && data.slingshotSlotId.size() <= 32
+        && data.status in ['pending', 'accepted', 'declined']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPlacedBlock(data) {
+      return data.keys().hasAll(['id', 'teamId', 'shapeId', 'materialId', 'position', 'quaternion', 'ownerId', 'ownerName', 'ownerColor', 'settled', 'onPlot', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'teamId', 'shapeId', 'materialId', 'position', 'quaternion', 'velocity', 'ownerId', 'ownerName', 'ownerColor', 'settled', 'onPlot', 'isFoundation', 'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'createdAt', 'updatedAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && data.shapeId is string && data.shapeId.size() >= 1 && data.shapeId.size() <= 32
+        && data.materialId is string && data.materialId.size() >= 1 && data.materialId.size() <= 24
+        && data.position is list && data.position.size() == 3 && data.position[0] is number && data.position[1] is number && data.position[2] is number
+        && data.quaternion is list && data.quaternion.size() == 4 && data.quaternion[0] is number && data.quaternion[1] is number && data.quaternion[2] is number && data.quaternion[3] is number
+        && (!('velocity' in data) || (data.velocity is list && data.velocity.size() == 3 && data.velocity[0] is number && data.velocity[1] is number && data.velocity[2] is number))
+        && isValidId(data.ownerId)
+        && data.ownerName is string && data.ownerName.size() >= 2 && data.ownerName.size() <= 24
+        && data.ownerColor is string && data.ownerColor.size() >= 4 && data.ownerColor.size() <= 16
+        && data.settled is bool
+        && data.onPlot is bool
+        && (!('isFoundation' in data) || data.isFoundation is bool)
+        && (!('magnetLinks' in data) || (data.magnetLinks is list && data.magnetLinks.size() <= 12 && (data.magnetLinks.size() == 0 || data.magnetLinks[0] is string)))
+        && (!('blueprintSlotId' in data) || data.blueprintSlotId == null || (data.blueprintSlotId is string && data.blueprintSlotId.size() <= 48))
+        && (!('accuracyBonus' in data) || (data.accuracyBonus is number && data.accuracyBonus >= 0 && data.accuracyBonus <= 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScoreLog(data) {
+      return data.keys().hasAll(['id', 'teamId', 'playerId', 'playerName', 'delta', 'reason', 'category', 'createdAt'])
+        && data.keys().hasOnly(['id', 'teamId', 'playerId', 'playerName', 'delta', 'reason', 'category', 'createdAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && isValidId(data.teamId) && data.teamId.size() <= 64
+        && isValidId(data.playerId)
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 24
+        && data.delta is number && data.delta >= -5000 && data.delta <= 5000
+        && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 120
+        && data.category in ['accuracy', 'blueprint', 'timer_bonus', 'timer_penalty', 'shop', 'launch', 'dynamite', 'election']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidChatMessage(data) {
+      return data.keys().hasAll(['id', 'channel', 'playerId', 'playerName', 'playerColor', 'avatarId', 'text', 'createdAt'])
+        && data.keys().hasOnly(['id', 'channel', 'teamId', 'playerId', 'playerName', 'playerColor', 'avatarId', 'text', 'kind', 'createdAt'])
+        && isValidId(data.id) && data.id.size() <= 64
+        && data.channel in ['city', 'team']
+        && (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() <= 64))
+        && isValidId(data.playerId)
+        && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 24
+        && data.playerColor is string && data.playerColor.size() >= 4 && data.playerColor.size() <= 16
+        && data.avatarId is string && data.avatarId.size() >= 1 && data.avatarId.size() <= 24
+        && data.text is string && data.text.size() >= 1 && data.text.size() <= 240
+        && (!('kind' in data) || data.kind in ['chat', 'system', 'achievement'])
+        && data.createdAt is timestamp;
+    }
+
+    // CollectionGroup query for incoming user invites
+    match /{path=**}/invites/{inviteId} {
+      allow list: if isSignedIn() && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+    }
+
+    // 1. Private User Profile (Strict PII isolation)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserPrivate(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'player'
+        && incoming().points == 100
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserPrivate(incoming())
+        && incoming().uid == existing().uid
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().points <= existing().points + 500
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 2. Public Player Card (No PII)
+    match /publicPlayers/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.uid is string;
+      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
+        && isValidPublicPlayer(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
+        && isValidPublicPlayer(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarId', 'color', 'points', 'teamId', 'online', 'lastSeenAt', 'updatedAt']);
+      allow delete: if false;
+    }
+
+    // 3. Teams & Subcollections
+    match /teams/{teamId} {
+      allow get: if isSignedIn() && isValidId(teamId);
+      allow list: if isSignedIn() && resource.data.captainId is string;
+      allow create: if isSignedIn() && isValidId(teamId)
+        && isValidTeam(incoming())
+        && incoming().id == teamId
+        && incoming().captainId == request.auth.uid
+        && incoming().score == 0
+        && incoming().level == 1
+        && incoming().completedHouse == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(teamId)
+        && isValidTeam(incoming())
+        && incoming().id == existing().id
+        && incoming().plotIndex == existing().plotIndex
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isTeamCaptain(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'emblem', 'color', 'captainId', 'openJoin', 'score', 'level',
+            'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId',
+            'materials', 'slingshotSlots', 'timer', 'election', 'updatedAt'
+          ]))
+          || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'captainId', 'score', 'level', 'completedHouse', 'currentTurnPlayerId',
+            'materials', 'slingshotSlots', 'timer', 'election', 'updatedAt'
+          ]))
+          || (existsAfter(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['slingshotSlots', 'currentTurnPlayerId', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'votes', 'score', 'updatedAt'])
+        );
+      allow delete: if isTeamCaptain(teamId);
+
+      match /members/{memberId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(memberId);
+        allow list: if isSignedIn() && resource.data.teamId is string;
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(memberId)
+          && isValidTeamMember(incoming())
+          && incoming().teamId == teamId
+          && incoming().joinedAt == request.time
+          && incoming().updatedAt == request.time
+          && existsAfter(/databases/$(database)/documents/teams/$(teamId))
+          && (
+            (memberId == request.auth.uid && incoming().uid == request.auth.uid
+              && (
+                (incoming().role == 'captain' && getAfter(/databases/$(database)/documents/teams/$(teamId)).data.captainId == request.auth.uid)
+                || incoming().role == 'member'
+              ))
+            || ((isTeamCaptain(teamId) || isTeamHelper(teamId)) && incoming().role == 'member')
+          );
+        allow update: if isSignedIn() && isValidId(teamId) && isValidId(memberId)
+          && isValidTeamMember(incoming())
+          && incoming().uid == existing().uid
+          && incoming().teamId == existing().teamId
+          && incoming().joinedAt == existing().joinedAt
+          && incoming().updatedAt == request.time
+          && (
+            (memberId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'avatarId', 'color', 'score', 'blocksLaunched', 'blocksOnPlot', 'accuracyHits', 'updatedAt'
+            ]))
+            || (isTeamCaptain(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'role', 'slingshotSlotId', 'score', 'updatedAt'
+            ]))
+            || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'score', 'role', 'updatedAt'
+            ]))
+          );
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(memberId)
+          && (memberId == request.auth.uid || isTeamCaptain(teamId));
+      }
+
+      match /joinRequests/{playerId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(playerId)
+          && (playerId == request.auth.uid || isTeamCaptain(teamId) || isTeamHelper(teamId));
+        allow list: if isSignedIn() && (resource.data.playerId == request.auth.uid || resource.data.captainId == request.auth.uid);
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(playerId)
+          && playerId == request.auth.uid
+          && isValidJoinRequest(incoming())
+          && incoming().playerId == request.auth.uid
+          && incoming().teamId == teamId
+          && incoming().captainId == get(/databases/$(database)/documents/teams/$(teamId)).data.captainId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(playerId)
+          && (playerId == request.auth.uid || isTeamCaptain(teamId) || isTeamHelper(teamId));
+      }
+
+      match /invites/{inviteId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(inviteId)
+          && (existing().toUid == request.auth.uid || existing().fromUid == request.auth.uid || isTeamCaptain(teamId));
+        allow list: if isSignedIn() && (resource.data.toUid == request.auth.uid || resource.data.fromUid == request.auth.uid);
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(inviteId)
+          && isTeamMember(teamId)
+          && isValidTeamInvite(incoming())
+          && incoming().id == inviteId
+          && incoming().teamId == teamId
+          && incoming().fromUid == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn() && isValidId(teamId) && isValidId(inviteId)
+          && isValidTeamInvite(incoming())
+          && incoming().id == existing().id
+          && incoming().teamId == existing().teamId
+          && incoming().fromUid == existing().fromUid
+          && incoming().toUid == existing().toUid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status == 'pending'
+          && existing().toUid == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(inviteId)
+          && (existing().fromUid == request.auth.uid || isTeamCaptain(teamId));
+      }
+
+      match /blocks/{blockId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(blockId);
+        allow list: if isSignedIn() && resource.data.teamId is string;
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(blockId)
+          && isTeamMember(teamId)
+          && isValidPlacedBlock(incoming())
+          && incoming().id == blockId
+          && incoming().teamId == teamId
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isSignedIn() && isValidId(teamId) && isValidId(blockId)
+          && isTeamMember(teamId)
+          && isValidPlacedBlock(incoming())
+          && incoming().id == existing().id
+          && incoming().teamId == existing().teamId
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'position', 'quaternion', 'velocity', 'settled', 'onPlot', 'isFoundation',
+            'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'updatedAt'
+          ]);
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(blockId) && isTeamMember(teamId);
+      }
+
+      match /scoreLogs/{logId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(logId);
+        allow list: if isSignedIn() && resource.data.teamId is string;
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(logId)
+          && isTeamMember(teamId)
+          && isValidScoreLog(incoming())
+          && incoming().id == logId
+          && incoming().teamId == teamId
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /chat/{msgId} {
+        allow get: if isSignedIn() && isValidId(teamId) && isValidId(msgId) && isTeamMember(teamId);
+        allow list: if isSignedIn() && resource.data.teamId == teamId && resource.data.channel == 'team';
+        allow create: if isSignedIn() && isValidId(teamId) && isValidId(msgId)
+          && isTeamMember(teamId)
+          && isValidChatMessage(incoming())
+          && incoming().id == msgId
+          && incoming().channel == 'team'
+          && incoming().teamId == teamId
+          && incoming().playerId == request.auth.uid
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // 4. Global City Chat
+    match /cityChat/{msgId} {
+      allow get: if isSignedIn() && isValidId(msgId);
+      allow list: if isSignedIn() && resource.data.channel == 'city';
+      allow create: if isSignedIn() && isValidId(msgId)
+        && isValidChatMessage(incoming())
+        && incoming().id == msgId
+        && incoming().channel == 'city'
+        && incoming().playerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // 5. Global City Meta
+    match /cityMeta/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+      allow list: if false;
+      allow create, update: if isSignedIn() && isValidId(docId)
+        && incoming().keys().hasAll(['targetHouses', 'updatedBy', 'updatedAt'])
+        && incoming().keys().hasOnly(['targetHouses', 'updatedBy', 'updatedAt'])
+        && incoming().targetHouses in [10, 30, 60, 100]
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+  }
+}

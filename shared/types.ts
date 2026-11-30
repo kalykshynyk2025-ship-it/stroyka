@@ -37,7 +37,15 @@ export type MaterialId =
   | 'stone'
   | 'plank';
 
+export type MaterialStockKey = ShapeId | 'dynamite';
+
 export type TeamRole = 'captain' | 'helper' | 'member';
+
+export type BuildMode = 'turn_based' | 'free';
+
+export type PlotSide = 'south' | 'north' | 'west' | 'east';
+
+export type ThrowArc = 'low' | 'medium' | 'high';
 
 export interface BuildingElementDef {
   id: ShapeId;
@@ -48,6 +56,8 @@ export interface BuildingElementDef {
   houseTag?: 'wall' | 'window' | 'door' | 'slab' | 'roof' | 'balcony' | 'chimney' | 'stairs';
   description: string;
   initialStock: number;
+  shopPackSize: number;
+  shopPrice: number;
 }
 
 export interface MaterialPhysicsDef {
@@ -67,11 +77,108 @@ export interface MaterialPhysicsDef {
 export interface PlayerProfile {
   id: string;
   name: string;
+  email: string;
+  age: number;
   avatarId: string;
   color: string;
+  points: number;
   level: number;
   xp: number;
-  coins: number;
+  role: 'player' | 'admin';
+  emailVerified?: boolean;
+}
+
+export interface PublicPlayer {
+  uid: string;
+  displayName: string;
+  avatarId: string;
+  color: string;
+  points: number;
+  teamId: string | null;
+  online: boolean;
+}
+
+export interface SlingshotSlot {
+  id: string;
+  label: string;
+  side: PlotSide;
+  position: [number, number, number];
+  yaw: number;
+  playerId: string | null;
+}
+
+export interface BuildTimer {
+  active: boolean;
+  label: string;
+  targetStage: number;
+  durationSec: number;
+  startedAtMs: number;
+  endsAtMs: number;
+  penaltyPoints: number;
+  rewardPoints: number;
+  resolved: boolean;
+}
+
+export interface CaptainElection {
+  active: boolean;
+  round: number;
+  candidateIds: string[];
+  votes: Record<string, string>; // voterUid -> candidateUid
+  startedAtMs: number;
+  endsAtMs: number;
+  reason: string;
+}
+
+export interface ScoreLogEntry {
+  id: string;
+  teamId: string;
+  playerId: string;
+  playerName: string;
+  delta: number;
+  reason: string;
+  category:
+    | 'accuracy'
+    | 'blueprint'
+    | 'timer_bonus'
+    | 'timer_penalty'
+    | 'shop'
+    | 'launch'
+    | 'dynamite'
+    | 'election';
+  createdAt: number;
+}
+
+export interface TeamInvite {
+  id: string;
+  fromUid: string;
+  fromName: string;
+  toUid: string;
+  toName: string;
+  teamId: string;
+  teamName: string;
+  slingshotSlotId: string;
+  status: 'pending' | 'accepted' | 'declined';
+  createdAt: number;
+}
+
+export interface BlueprintSlot {
+  id: string;
+  stage: number;
+  label: string;
+  shapeId: ShapeId;
+  materialId: MaterialId;
+  position: [number, number, number];
+  yawDeg: number;
+  isFoundation: boolean;
+  points: number;
+}
+
+export interface BlueprintDef {
+  id: string;
+  name: string;
+  description: string;
+  difficulty: string;
+  slots: BlueprintSlot[];
 }
 
 export interface PlacedBlock3D {
@@ -81,12 +188,16 @@ export interface PlacedBlock3D {
   materialId: MaterialId;
   position: [number, number, number];
   quaternion: [number, number, number, number];
+  velocity?: [number, number, number];
   ownerId: string;
   ownerName: string;
   ownerColor: string;
   settled: boolean;
   onPlot: boolean;
+  isFoundation?: boolean;
   magnetLinks?: string[];
+  blueprintSlotId?: string | null;
+  accuracyBonus?: number;
   createdAt: number;
 }
 
@@ -96,14 +207,18 @@ export interface TeamMember {
   avatarId: string;
   color: string;
   role: TeamRole;
+  slingshotSlotId: string;
   score: number;
   blocksLaunched: number;
   blocksOnPlot: number;
+  accuracyHits: number;
   online: boolean;
 }
 
 export interface JoinRequest {
   playerId: string;
+  teamId: string;
+  captainId: string;
   playerName: string;
   avatarId: string;
   color: string;
@@ -127,12 +242,20 @@ export interface TeamData {
   plotIndex: number;
   score: number;
   level: number;
+  buildMode: BuildMode;
+  currentTurnPlayerId: string | null;
+  blueprintId: string;
+  materials: Record<MaterialStockKey, number>;
+  slingshotSlots: SlingshotSlot[];
+  timer: BuildTimer | null;
+  election: CaptainElection | null;
   members: TeamMember[];
   joinRequests: JoinRequest[];
   blocks: PlacedBlock3D[];
+  scoreLogs: ScoreLogEntry[];
   completedHouse: boolean;
-  likes: string[]; // playerIds
-  votes: string[]; // playerIds
+  likes: string[];
+  votes: string[];
   createdAt: number;
 }
 
@@ -154,25 +277,5 @@ export interface CityState {
   targetHouses: number;
   cityChat: ChatMessage[];
   teamChats: Record<string, ChatMessage[]>;
-  onlinePlayers: { id: string; name: string; avatarId: string; color: string; teamId: string | null }[];
-}
-
-export interface QuestState {
-  id: string;
-  title: string;
-  description: string;
-  rewardPoints: number;
-  badgeTitle: string;
-  completed: boolean;
-  progressText: string;
-}
-
-export interface RoomPlayer extends PlayerProfile {
-  score: number;
-  elementsPlaced: number;
-  hitsDealt: number;
-  praisesReceived: number;
-  votesReceived: number;
-  isHost: boolean;
-  connected: boolean;
+  onlinePlayers: PublicPlayer[];
 }

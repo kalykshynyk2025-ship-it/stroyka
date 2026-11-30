@@ -478,6 +478,19 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
 
       {/* Bottom Selected Plot Inspection Card + Quick Team Switcher */}
       <div className="fixed bottom-4 inset-x-4 z-20 flex flex-col items-center gap-2.5 pointer-events-none">
+        {city.teams.length === 0 && (
+          <div className="max-w-md w-full bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-4 text-center shadow-[0_6px_0_rgba(117,72,232,0.22)] pointer-events-auto space-y-2">
+            <div className="font-display font-black text-sm text-[#2E1065]">
+              Участки города ждут первых строителей!
+            </div>
+            <button
+              onClick={onOpenTeams}
+              className="px-4 py-2 rounded-xl bg-[#B7F542] text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] cursor-pointer"
+            >
+              Создать команду и занять участок
+            </button>
+          </div>
+        )}
         {selectedTeam && (
           <div className="max-w-xl w-full bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-4 shadow-[0_6px_0_rgba(117,72,232,0.22)] flex flex-wrap items-center justify-between gap-3 pointer-events-auto">
             <div className="flex items-center gap-3 min-w-0">

@@ -1,55 +1,24 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { CityMap3D } from './components/CityMap3D.tsx';
 import { HomeScreen } from './components/HomeScreen.tsx';
 import { SlingshotArena3D } from './components/SlingshotArena3D.tsx';
 import { TeamHubView } from './components/TeamHubView.tsx';
 import { useCitySync } from './hooks/useCitySync.ts';
-import type { PlacedBlock3D, PlayerProfile, ScreenView } from '../shared/types.ts';
-
-const PROFILE_STORAGE_KEY = 'bashnya_city_profile_v2';
-
-function loadOrCreateProfile(): PlayerProfile {
-  try {
-    if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-      const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed.id === 'string' && typeof parsed.name === 'string') {
-          return {
-            ...parsed,
-            level: parsed.level ?? 7,
-            xp: parsed.xp ?? 680,
-            coins: parsed.coins ?? 1250,
-          };
-        }
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return {
-    id: `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-    name: 'Архитектор',
-    avatarId: 'architect',
-    color: '#7548E8',
-    level: 7,
-    xp: 680,
-    coins: 1250,
-  };
-}
+import type { PlacedBlock3D, ScreenView } from '../shared/types.ts';
 
 interface ErrorBoundaryState {
   hasError: boolean;
+  message: string;
 }
 
 class GameErrorBoundary extends React.Component<
   { children: React.ReactNode; onReset: () => void },
   ErrorBoundaryState
 > {
-  state: ErrorBoundaryState = { hasError: false };
+  state: ErrorBoundaryState = { hasError: false, message: '' };
 
-  static getDerivedStateFromError(): ErrorBoundaryState {
-    return { hasError: true };
+  static getDerivedStateFromError(err: Error): ErrorBoundaryState {
+    return { hasError: true, message: err?.message ?? '' };
   }
 
   render() {
@@ -58,14 +27,14 @@ class GameErrorBoundary extends React.Component<
         <div className="min-h-screen w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
             <h2 className="font-display text-xl font-black text-[#2E1065]">
-              Не удалось загрузить 3D-сцену
+              Произошла ошибка загрузки
             </h2>
             <p className="text-sm text-slate-700">
-              Проверьте поддержку WebGL в браузере или вернитесь в главное меню.
+              Проверьте подключение или вернитесь в главное меню.
             </p>
             <button
               onClick={() => {
-                this.setState({ hasError: false });
+                this.setState({ hasError: false, message: '' });
                 this.props.onReset();
               }}
               className="px-6 py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
@@ -81,7 +50,6 @@ class GameErrorBoundary extends React.Component<
 }
 
 export default function App() {
-  const [profile, setProfile] = useState<PlayerProfile>(() => loadOrCreateProfile());
   const [screen, setScreen] = useState<ScreenView>('menu');
   const [teamHubTab, setTeamHubTab] = useState<
     'teams' | 'create' | 'manage' | 'leaderboard'
@@ -106,7 +74,7 @@ export default function App() {
   );
 
   const citySync = useCitySync({
-    player: profile,
+    activeTeamId: activeArenaTeamId,
     onBlockLaunched: (teamId, block) => {
       remoteHandlersRef.current?.onRemoteLaunch(teamId, block);
     },
@@ -118,65 +86,64 @@ export default function App() {
     },
   });
 
-  useEffect(() => {
-    try {
-      if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
-        localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
-      }
-    } catch {
-      // ignore
-    }
-  }, [profile]);
+  const profile = citySync.profile;
 
   const myTeam = useMemo(() => {
+    if (!profile) return null;
     return (
       citySync.city.teams.find((t) =>
         t.members.some((m) => m.id === profile.id),
       ) ?? null
     );
-  }, [citySync.city.teams, profile.id]);
+  }, [citySync.city.teams, profile]);
 
-  // Ensure a player clicking Play jumps straight into the 3D slingshot arena immediately
-  const handlePlaySlingshot = () => {
+  const handlePlaySlingshot = async () => {
+    if (!profile) return;
     if (myTeam) {
       setActiveArenaTeamId(myTeam.id);
       setScreen('arena');
       return;
     }
-    const openTeam = citySync.city.teams.find((t) => t.openJoin);
+    const openTeam = citySync.city.teams.find(
+      (t) => t.openJoin && t.slingshotSlots.some((s) => !s.playerId),
+    );
     if (openTeam) {
-      citySync.requestJoinTeam(openTeam.id);
+      await citySync.requestJoinTeam(openTeam.id);
       setActiveArenaTeamId(openTeam.id);
       setScreen('arena');
       return;
     }
-    const createdId = citySync.createTeam({
-      name: `Участок ${profile.name}`,
+    const createdId = await citySync.createTeam({
+      name: `Участок ${profile.name}`.slice(0, 32),
       emblem: 'home',
       color: profile.color,
       openJoin: true,
+      blueprintId: 'cottage',
+      buildMode: 'free',
     });
     setActiveArenaTeamId(createdId);
     setScreen('arena');
   };
 
-  const handleQuickSandbox = () => {
+  const handleQuickSandbox = async () => {
+    if (!profile) return;
     if (myTeam) {
       setActiveArenaTeamId(myTeam.id);
       setScreen('arena');
       return;
     }
-    const createdId = citySync.createTeam({
-      name: `Участок ${profile.name}`,
+    const createdId = await citySync.createTeam({
+      name: `Участок ${profile.name}`.slice(0, 32),
       emblem: 'tower',
       color: profile.color,
       openJoin: true,
+      blueprintId: 'free',
+      buildMode: 'free',
     });
     setActiveArenaTeamId(createdId);
     setScreen('arena');
   };
 
-  // Resolve which team is open in Arena
   const arenaTeam = useMemo(() => {
     if (activeArenaTeamId) {
       return (
@@ -191,7 +158,7 @@ export default function App() {
 
   let content: React.ReactNode;
 
-  if (screen === 'arena' && arenaTeam) {
+  if (profile && screen === 'arena' && arenaTeam) {
     const isSpectating = !arenaTeam.members.some((m) => m.id === profile.id);
     content = (
       <SlingshotArena3D
@@ -203,6 +170,15 @@ export default function App() {
         onLaunchBlock={citySync.launchBlock}
         onSyncBlocks={citySync.syncBlocks}
         onReclaimFallen={citySync.reclaimFallenBlock}
+        onDetonateDynamite={citySync.detonateDynamite}
+        onBuyMaterial={citySync.buyMaterialPack}
+        onSetBuildMode={citySync.setBuildMode}
+        onSetBlueprint={citySync.setBlueprintId}
+        onStartTimer={(tId, label, stage, sec) =>
+          citySync.startBuildTimer(tId, label, stage, sec)
+        }
+        onResolveTimer={citySync.resolveBuildTimer}
+        onCastCaptainVote={citySync.castCaptainVote}
         onCompleteHouse={citySync.completeHouse}
         onLikeTeam={citySync.toggleLikeTeam}
         onVoteTeam={citySync.voteBestTeam}
@@ -216,7 +192,7 @@ export default function App() {
         registerRemoteHandlers={registerRemoteHandlers}
       />
     );
-  } else if (screen === 'city') {
+  } else if (profile && screen === 'city') {
     content = (
       <CityMap3D
         city={citySync.city}
@@ -240,7 +216,7 @@ export default function App() {
         onBackToMenu={() => setScreen('menu')}
       />
     );
-  } else if (screen === 'teams' || screen === 'leaderboard') {
+  } else if (profile && (screen === 'teams' || screen === 'leaderboard')) {
     content = (
       <TeamHubView
         initialTab={screen === 'leaderboard' ? 'leaderboard' : teamHubTab}
@@ -255,6 +231,9 @@ export default function App() {
         onPromoteHelper={citySync.promoteHelper}
         onTransferCaptain={citySync.transferCaptain}
         onLeaveTeam={citySync.leaveTeam}
+        onAddSlingshotSlot={citySync.addSlingshotSlot}
+        onInvitePlayer={citySync.sendTeamInvite}
+        onSetBuildMode={citySync.setBuildMode}
         onEnterArena={(teamId) => {
           setActiveArenaTeamId(teamId);
           setScreen('arena');
@@ -266,17 +245,33 @@ export default function App() {
   } else {
     content = (
       <HomeScreen
+        authReady={citySync.authReady}
+        isAuthenticated={Boolean(citySync.authUser && profile)}
+        needsProfileSetup={citySync.needsProfileSetup}
+        authBusy={citySync.authBusy}
+        authError={citySync.authError}
+        onClearAuthError={() => citySync.setAuthError('')}
         profile={profile}
         city={citySync.city}
         myTeam={myTeam}
-        onUpdateProfile={setProfile}
-        onPlaySlingshot={handlePlaySlingshot}
-        onQuickSandbox={handleQuickSandbox}
+        incomingInvites={citySync.incomingInvites}
+        onRegisterEmail={citySync.registerWithEmail}
+        onLoginEmail={citySync.loginWithEmail}
+        onLoginGoogle={citySync.loginWithGoogle}
+        onCompleteGoogleProfile={citySync.completeGoogleProfile}
+        onLogout={citySync.logout}
+        onUpdateProfile={citySync.updateProfile}
+        onInvitePlayer={citySync.sendTeamInvite}
+        onRespondInvite={citySync.respondToInvite}
+        onPlaySlingshot={() => void handlePlaySlingshot()}
+        onQuickSandbox={() => void handleQuickSandbox()}
         onOpenTeams={(tab) => {
           setTeamHubTab(tab);
           setScreen('teams');
         }}
         onOpenCityMap={() => setScreen('city')}
+        authEmailHint={citySync.authUser?.email ?? ''}
+        authNameHint={citySync.authUser?.displayName ?? ''}
       />
     );
   }

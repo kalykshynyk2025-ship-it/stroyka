@@ -3,8 +3,11 @@ import type {
   HouseMilestone,
   MaterialId,
   MaterialPhysicsDef,
+  MaterialStockKey,
   PlacedBlock3D,
+  PlotSide,
   ShapeId,
+  SlingshotSlot,
 } from './types.ts';
 
 export const PLAYER_COLORS = [
@@ -147,7 +150,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'wall',
     description: 'Плотный кирпичный блок для стен и опор',
-    initialStock: 24,
+    initialStock: 14,
+    shopPackSize: 4,
+    shopPrice: 20,
   },
   {
     id: 'wood_beam',
@@ -157,7 +162,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'slab',
     description: 'Длинная деревянная балка для перекрытий',
-    initialStock: 16,
+    initialStock: 10,
+    shopPackSize: 3,
+    shopPrice: 25,
   },
   {
     id: 'round_log',
@@ -167,27 +174,33 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'cylinder',
     houseTag: 'wall',
     description: 'Массивное круглое бревно',
-    initialStock: 14,
+    initialStock: 10,
+    shopPackSize: 3,
+    shopPrice: 25,
   },
   {
     id: 'cube',
     name: 'Куб',
-    defaultMaterial: 'wood',
+    defaultMaterial: 'stone',
     size: [0.58, 0.58, 0.58],
     kind: 'box',
     houseTag: 'wall',
-    description: 'Универсальный строительный куб',
-    initialStock: 20,
+    description: 'Универсальный фундаментный или опорный куб',
+    initialStock: 12,
+    shopPackSize: 4,
+    shopPrice: 20,
   },
   {
     id: 'rectangle',
-    name: 'Прямоугольник',
-    defaultMaterial: 'brick',
+    name: 'Блок 1-го эт.',
+    defaultMaterial: 'stone',
     size: [1.05, 0.48, 0.5],
     kind: 'box',
     houseTag: 'wall',
-    description: 'Широкий блок для первого этажа',
-    initialStock: 16,
+    description: 'Широкий блок для фундамента и первого этажа',
+    initialStock: 12,
+    shopPackSize: 4,
+    shopPrice: 25,
   },
   {
     id: 'triangle',
@@ -196,27 +209,33 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     size: [0.74, 0.62, 0.5],
     kind: 'prism',
     description: 'Треугольный фронтон или упор',
-    initialStock: 12,
+    initialStock: 8,
+    shopPackSize: 3,
+    shopPrice: 20,
   },
   {
     id: 'cylinder',
-    name: 'Цилиндр',
+    name: 'Колонна',
     defaultMaterial: 'stone',
     size: [0.48, 0.94, 0.48],
     kind: 'cylinder',
     houseTag: 'wall',
     description: 'Опорная колонна-цилиндр',
-    initialStock: 14,
+    initialStock: 10,
+    shopPackSize: 3,
+    shopPrice: 25,
   },
   {
     id: 'cone',
-    name: 'Конус',
+    name: 'Шпиль',
     defaultMaterial: 'brick',
     size: [0.66, 0.78, 0.66],
     kind: 'cone',
     houseTag: 'roof',
     description: 'Конический шпиль башенки',
-    initialStock: 10,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 30,
   },
   {
     id: 'metal_sheet',
@@ -226,7 +245,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'slab',
     description: 'Прочная металлическая плита',
-    initialStock: 12,
+    initialStock: 8,
+    shopPackSize: 2,
+    shopPrice: 30,
   },
   {
     id: 'glass_panel',
@@ -236,7 +257,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'window',
     description: 'Прозрачная панорамная панель',
-    initialStock: 12,
+    initialStock: 8,
+    shopPackSize: 3,
+    shopPrice: 25,
   },
   {
     id: 'wall',
@@ -246,7 +269,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'wall',
     description: 'Вертикальная несущая стена',
-    initialStock: 18,
+    initialStock: 12,
+    shopPackSize: 3,
+    shopPrice: 30,
   },
   {
     id: 'window',
@@ -256,7 +281,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'window',
     houseTag: 'window',
     description: 'Оконный блок в раме',
-    initialStock: 10,
+    initialStock: 8,
+    shopPackSize: 2,
+    shopPrice: 25,
   },
   {
     id: 'door',
@@ -266,7 +293,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'door',
     houseTag: 'door',
     description: 'Входная дверь дома',
-    initialStock: 8,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 25,
   },
   {
     id: 'slab',
@@ -276,7 +305,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'slab',
     description: 'Межэтажное перекрытие',
-    initialStock: 12,
+    initialStock: 8,
+    shopPackSize: 2,
+    shopPrice: 35,
   },
   {
     id: 'roof',
@@ -286,7 +317,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'roof',
     houseTag: 'roof',
     description: 'Двускатная крыша дома',
-    initialStock: 8,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 40,
   },
   {
     id: 'balcony',
@@ -296,7 +329,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'balcony',
     houseTag: 'balcony',
     description: 'Лёгкий балкон с перилами',
-    initialStock: 8,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 30,
   },
   {
     id: 'chimney',
@@ -306,7 +341,9 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'box',
     houseTag: 'chimney',
     description: 'Кирпичный дымоход на крышу',
-    initialStock: 8,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 20,
   },
   {
     id: 'stairs',
@@ -316,13 +353,95 @@ export const BUILDING_ELEMENTS: BuildingElementDef[] = [
     kind: 'stairs',
     houseTag: 'stairs',
     description: 'Лестничный марш',
-    initialStock: 8,
+    initialStock: 6,
+    shopPackSize: 2,
+    shopPrice: 25,
   },
 ];
 
 export const ELEMENT_MAP: Record<ShapeId, BuildingElementDef> = Object.fromEntries(
   BUILDING_ELEMENTS.map((e) => [e.id, e]),
 ) as Record<ShapeId, BuildingElementDef>;
+
+export const DYNAMITE_DEF = {
+  id: 'dynamite' as const,
+  name: 'Динамит',
+  description: 'Точечно удаляет ОДИН неверно установленный блок, не разрушая остальную постройку.',
+  initialStock: 3,
+  shopPackSize: 1,
+  shopPrice: 35,
+};
+
+export interface ShopItemDef {
+  key: MaterialStockKey;
+  name: string;
+  packSize: number;
+  price: number;
+  description: string;
+  isDynamite?: boolean;
+}
+
+export const SHOP_ITEMS: ShopItemDef[] = [
+  {
+    key: 'dynamite',
+    name: DYNAMITE_DEF.name,
+    packSize: DYNAMITE_DEF.shopPackSize,
+    price: DYNAMITE_DEF.shopPrice,
+    description: DYNAMITE_DEF.description,
+    isDynamite: true,
+  },
+  ...BUILDING_ELEMENTS.map((el) => ({
+    key: el.id as MaterialStockKey,
+    name: el.name,
+    packSize: el.shopPackSize,
+    price: el.shopPrice,
+    description: el.description,
+  })),
+];
+
+export function createInitialTeamMaterials(): Record<MaterialStockKey, number> {
+  const map = {} as Record<MaterialStockKey, number>;
+  for (const el of BUILDING_ELEMENTS) {
+    map[el.id] = el.initialStock;
+  }
+  map.dynamite = DYNAMITE_DEF.initialStock;
+  return map;
+}
+
+function makeSlot(id: string, label: string, side: PlotSide, x: number, z: number): SlingshotSlot {
+  return {
+    id,
+    label,
+    side,
+    position: [Number(x.toFixed(2)), 0, Number(z.toFixed(2))],
+    yaw: Number(Math.atan2(x, z).toFixed(4)),
+    playerId: null,
+  };
+}
+
+export function createDefaultSlingshotSlots(): SlingshotSlot[] {
+  return [
+    makeSlot('slot-sw', 'Юго-Запад (Капитан)', 'south', -3.0, 5.15),
+    makeSlot('slot-se', 'Юго-Восток', 'south', 3.0, 5.15),
+    makeSlot('slot-nw', 'Северо-Запад', 'north', -3.0, -5.15),
+    makeSlot('slot-ne', 'Северо-Восток', 'north', 3.0, -5.15),
+  ];
+}
+
+export const EXTRA_SLINGSHOT_CANDIDATES: Omit<SlingshotSlot, 'playerId'>[] = [
+  makeSlot('slot-s-mid', 'Юг · Центр', 'south', 0, 5.35),
+  makeSlot('slot-n-mid', 'Север · Центр', 'north', 0, -5.35),
+  makeSlot('slot-w-1', 'Запад · Юг', 'west', -5.85, 2.1),
+  makeSlot('slot-w-2', 'Запад · Центр', 'west', -5.95, 0),
+  makeSlot('slot-w-3', 'Запад · Север', 'west', -5.85, -2.1),
+  makeSlot('slot-e-1', 'Восток · Юг', 'east', 5.85, 2.1),
+  makeSlot('slot-e-2', 'Восток · Центр', 'east', 5.95, 0),
+  makeSlot('slot-e-3', 'Восток · Север', 'east', 5.85, -2.1),
+  makeSlot('slot-sw-out', 'Юг · Левый край', 'south', -4.8, 5.15),
+  makeSlot('slot-se-out', 'Юг · Правый край', 'south', 4.8, 5.15),
+  makeSlot('slot-nw-out', 'Север · Левый край', 'north', -4.8, -5.15),
+  makeSlot('slot-ne-out', 'Север · Правый край', 'north', 4.8, -5.15),
+];
 
 export const CITY_MILESTONES = [
   { houses: 10, label: 'Маленькое поселение' },

@@ -2,12 +2,14 @@ import React, { useEffect, useState } from 'react';
 import {
   Award,
   Check,
-  Gift,
   History,
   Layers,
+  LogIn,
+  LogOut,
+  Mail,
   Music,
   Settings,
-  Target,
+  ShieldCheck,
   User,
   UserPlus,
   Volume2,
@@ -16,14 +18,16 @@ import {
 } from 'lucide-react';
 import {
   AVATARS,
+  BUILDING_ELEMENTS,
   MATERIALS_3D,
   PLAYER_COLORS,
-  BUILDING_ELEMENTS,
 } from '../../shared/catalog.ts';
 import type {
   CityState,
   PlayerProfile,
+  PublicPlayer,
   TeamData,
+  TeamInvite,
 } from '../../shared/types.ts';
 import { soundEngine } from '../utils/audio.ts';
 import {
@@ -39,138 +43,121 @@ import { PlayerAvatar } from './GameIcons.tsx';
 import { MenuScene3D } from './MenuScene3D.tsx';
 
 interface HomeScreenProps {
-  profile: PlayerProfile;
-  city: CityState | null;
+  authReady: boolean;
+  isAuthenticated: boolean;
+  needsProfileSetup: boolean;
+  authBusy: boolean;
+  authError: string;
+  onClearAuthError: () => void;
+  profile: PlayerProfile | null;
+  city: CityState;
   myTeam: TeamData | null;
-  onUpdateProfile: (profile: PlayerProfile) => void;
+  incomingInvites: TeamInvite[];
+  onRegisterEmail: (params: {
+    displayName: string;
+    email: string;
+    age: number;
+    password: string;
+    avatarId: string;
+    color: string;
+  }) => Promise<void>;
+  onLoginEmail: (email: string, password: string) => Promise<void>;
+  onLoginGoogle: () => Promise<void>;
+  onCompleteGoogleProfile: (params: {
+    displayName: string;
+    email: string;
+    age: number;
+    avatarId: string;
+    color: string;
+  }) => Promise<void>;
+  onLogout: () => Promise<void>;
+  onUpdateProfile: (next: Partial<Pick<PlayerProfile, 'name' | 'age' | 'avatarId' | 'color'>>) => Promise<void>;
+  onInvitePlayer: (teamId: string, target: PublicPlayer, slotId: string) => Promise<void>;
+  onRespondInvite: (invite: TeamInvite, accept: boolean) => Promise<void>;
   onPlaySlingshot: () => void;
   onQuickSandbox: () => void;
   onOpenTeams: (tab: 'teams' | 'create' | 'manage' | 'leaderboard') => void;
   onOpenCityMap: () => void;
+  authEmailHint?: string;
+  authNameHint?: string;
 }
 
 type ModalKind =
   | null
+  | 'auth'
   | 'settings'
   | 'profile'
-  | 'daily'
-  | 'rewards'
-  | 'achievements'
   | 'collection'
-  | 'results';
-
-interface FriendEntry {
-  id: string;
-  name: string;
-  avatarId: string;
-  color: string;
-  status: string;
-  online: boolean;
-  invited?: boolean;
-}
-
-const INITIAL_FRIENDS: FriendEntry[] = [
-  {
-    id: 'f1',
-    name: 'Алина',
-    avatarId: 'artist',
-    color: '#7548E8',
-    status: 'В сети',
-    online: true,
-  },
-  {
-    id: 'f2',
-    name: 'Максим',
-    avatarId: 'engineer',
-    color: '#D95B4D',
-    status: 'В лобби',
-    online: true,
-  },
-  {
-    id: 'f3',
-    name: 'Даня',
-    avatarId: 'pilot',
-    color: '#48C9D8',
-    status: 'Строит башню',
-    online: true,
-  },
-  {
-    id: 'f4',
-    name: 'Соня',
-    avatarId: 'captain',
-    color: '#A96D43',
-    status: 'Недавно была',
-    online: false,
-  },
-];
-
-const DAILY_TASKS = [
-  {
-    id: 'dt1',
-    title: 'Архитектор дня',
-    desc: 'Построй башню выше 6 метров',
-    reward: 120,
-    progress: '100%',
-    ready: true,
-  },
-  {
-    id: 'dt2',
-    title: 'Командный дух',
-    desc: 'Сыграй 1 матч в режиме «Строим вместе»',
-    reward: 150,
-    progress: '100%',
-    ready: true,
-  },
-  {
-    id: 'dt3',
-    title: 'Точный запуск',
-    desc: 'Отправь 5 элементов из рогатки на участок',
-    reward: 90,
-    progress: '3 / 5',
-    ready: false,
-  },
-];
-
-const ACHIEVEMENTS_LIST = [
-  { id: 'a1', title: 'Небоскрёб', desc: 'Дом выше 7.5 метров', unlocked: true },
-  { id: 'a2', title: 'Мастер сруба', desc: 'Здание только из дерева', unlocked: true },
-  { id: 'a3', title: 'Крепкий фундамент', desc: 'Уложить 10 элементов без падений', unlocked: false },
-  { id: 'a4', title: 'Градостроитель', desc: 'Завершить дом на общем участке', unlocked: false },
-];
-
-const RECENT_MATCHES = [
-  { id: 'm1', mode: 'Командная стройка', height: '8.4 м', score: 420, result: 'Дом готов' },
-  { id: 'm2', mode: 'Совместный район', height: '5.6 м', score: 310, result: 'Уложено 14 блоков' },
-  { id: 'm3', mode: 'Свободная стройка', height: '6.2 м', score: 385, result: 'Крыша установлена' },
-];
+  | 'results'
+  | 'invites';
 
 export const HomeScreen: React.FC<HomeScreenProps> = ({
+  authReady,
+  isAuthenticated,
+  needsProfileSetup,
+  authBusy,
+  authError,
+  onClearAuthError,
   profile,
   city,
   myTeam,
+  incomingInvites,
+  onRegisterEmail,
+  onLoginEmail,
+  onLoginGoogle,
+  onCompleteGoogleProfile,
+  onLogout,
   onUpdateProfile,
+  onInvitePlayer,
+  onRespondInvite,
   onPlaySlingshot,
   onQuickSandbox,
   onOpenTeams,
   onOpenCityMap,
+  authEmailHint = '',
+  authNameHint = '',
 }) => {
   const [modal, setModal] = useState<ModalKind>(null);
+  const [authTab, setAuthTab] = useState<'register' | 'login'>('register');
   const [toastMsg, setToastMsg] = useState('');
 
-  // Top Bar State
-  const [coins, setCoins] = useState<number>(profile.coins || 1250);
-  const [claimedIds, setClaimedIds] = useState<string[]>([]);
+  // Auth form fields
+  const [regName, setRegName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regAge, setRegAge] = useState('18');
+  const [regPassword, setRegPassword] = useState('');
+  const [regAvatar, setRegAvatar] = useState('architect');
+  const [regColor, setRegColor] = useState(PLAYER_COLORS[0]);
+
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+
+  // Profile edit state
+  const [editName, setEditName] = useState('');
+  const [editAge, setEditAge] = useState('18');
+
   const [soundMuted, setSoundMuted] = useState<boolean>(false);
   const [musicOn, setMusicOn] = useState<boolean>(false);
   const [graphicsQuality, setGraphicsQuality] = useState<'high' | 'balanced'>('high');
-  const [friends, setFriends] = useState<FriendEntry[]>(INITIAL_FRIENDS);
+  const [invitedUids, setInvitedUids] = useState<string[]>([]);
 
-  const playerLevel = profile.level || 7;
-  const playerXpPct = 68;
+  useEffect(() => {
+    if (needsProfileSetup) {
+      setRegName(authNameHint || '');
+      setRegEmail(authEmailHint || '');
+    }
+  }, [needsProfileSetup, authEmailHint, authNameHint]);
+
+  useEffect(() => {
+    if (profile) {
+      setEditName(profile.name);
+      setEditAge(String(profile.age));
+    }
+  }, [profile]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg(''), 2500);
+    window.setTimeout(() => setToastMsg(''), 2600);
   };
 
   useEffect(() => {
@@ -178,6 +165,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       soundEngine.setMusicEnabled(false);
     };
   }, []);
+
+  const requireAuthThen = (action: () => void) => {
+    if (!isAuthenticated || !profile) {
+      onClearAuthError();
+      setModal('auth');
+      return;
+    }
+    action();
+  };
 
   const handleToggleSound = () => {
     const next = !soundMuted;
@@ -192,38 +188,90 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     soundEngine.setMusicEnabled(next);
   };
 
-  const handleClaimReward = (id: string, amount: number) => {
-    if (claimedIds.includes(id)) return;
-    setClaimedIds((prev) => [...prev, id]);
-    setCoins((c) => c + amount);
-    soundEngine.playChime();
-    showToast(`Получено +${amount} монет!`);
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await onRegisterEmail({
+        displayName: regName,
+        email: regEmail,
+        age: Number(regAge),
+        password: regPassword,
+        avatarId: regAvatar,
+        color: regColor,
+      });
+      setModal(null);
+      soundEngine.playChime();
+      showToast('Аккаунт создан! Вам начислено 100 стартовых баллов.');
+    } catch {
+      // handled in authError
+    }
   };
 
-  const handleInviteFriend = (friendId: string, friendName: string) => {
-    setFriends((prev) =>
-      prev.map((f) => (f.id === friendId ? { ...f, invited: true } : f)),
-    );
-    soundEngine.playPlace(true);
-    showToast(`Приглашение отправлено: ${friendName}`);
+  const handleLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await onLoginEmail(loginEmail, loginPassword);
+      setModal(null);
+      soundEngine.playPlace(true);
+      showToast('С возвращением в стройку!');
+    } catch {
+      // handled in authError
+    }
+  };
+
+  const handleCompleteGoogleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await onCompleteGoogleProfile({
+        displayName: regName || authNameHint || 'Строитель',
+        email: regEmail || authEmailHint,
+        age: Number(regAge),
+        avatarId: regAvatar,
+        color: regColor,
+      });
+      setModal(null);
+      soundEngine.playChime();
+      showToast('Профиль создан! Начислено 100 стартовых баллов.');
+    } catch {
+      // handled in authError
+    }
   };
 
   const handleCopyInviteLink = async () => {
     const url = window.location.origin;
     try {
       await navigator.clipboard.writeText(url);
-      showToast('Ссылка на игру скопирована!');
+      showToast('Ссылка на игру скопирована! Отправьте её друзьям.');
     } catch {
       showToast('Скопируйте адрес из строки браузера');
     }
   };
 
+  const handleInviteRegisteredPlayer = async (target: PublicPlayer) => {
+    if (!myTeam) {
+      showToast('Сначала создайте или выберите команду, чтобы позвать игрока.');
+      return;
+    }
+    const freeSlot = myTeam.slingshotSlots.find((s) => !s.playerId);
+    if (!freeSlot) {
+      showToast('Нет свободных рогаток! Добавьте рогатку в разделе «Команда».');
+      return;
+    }
+    await onInvitePlayer(myTeam.id, target, freeSlot.id);
+    setInvitedUids((prev) => [...prev, target.uid]);
+    soundEngine.playPlace(true);
+    showToast(`Приглашение отправлено: ${target.displayName}`);
+  };
+
+  const otherPlayers = city.onlinePlayers.filter((op) => op.uid !== profile?.id);
+  const onlineCount = otherPlayers.filter((op) => op.online).length;
+  const playerLevel = profile?.level ?? 1;
+  const playerXpPct = Math.min(100, ((profile?.xp ?? 0) % 250) / 2.5);
+
   return (
     <div className="relative min-h-screen w-full overflow-x-hidden flex flex-col justify-between select-none">
-      {/* Living 3D Physics Arcade Background */}
       <MenuScene3D quality={graphicsQuality} />
 
-      {/* Toast Notification */}
       {toastMsg && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-[#7548E8] text-white font-display font-bold text-sm shadow-[0_4px_0_#4F25B8]">
           {toastMsg}
@@ -233,42 +281,54 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* TOP BAR */}
       <header className="relative z-10 w-full px-3 sm:px-6 pt-3 sm:pt-4">
         <div className="max-w-[1360px] mx-auto flex flex-wrap items-center justify-between gap-3">
-          {/* Top-Left: Logo + Player Avatar, Name & Level */}
           <div className="flex items-center gap-2.5 sm:gap-3.5">
             <div className="flex items-center gap-2.5 bg-[#F5E8D0]/[0.94] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.22)]">
               <LogoTowerIcon size={36} />
               <span className="font-display text-xl sm:text-2xl font-black tracking-tight text-[#7548E8] whitespace-nowrap">
-                БАШНЯ
+                СТРОЙКА
               </span>
             </div>
 
-            <button
-              onClick={() => setModal('profile')}
-              className="flex items-center gap-2.5 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-[1.02] active:translate-y-0.5 cursor-pointer"
-            >
-              <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={34} />
-              <div className="text-left min-w-0">
-                <div className="font-display text-sm font-extrabold text-[#2E1065] leading-tight truncate max-w-[110px] sm:max-w-[150px]">
-                  {profile.name}
-                </div>
-                <div className="flex items-center gap-2 mt-0.5">
-                  <span className="text-[11px] font-extrabold text-[#7548E8] tabular-nums">
-                    Ур. {playerLevel}
-                  </span>
-                  <div className="w-14 h-2 bg-white/80 rounded-full overflow-hidden border border-[#7548E8]/25">
-                    <div
-                      className="h-full bg-[#B7F542] rounded-full"
-                      style={{ width: `${playerXpPct}%` }}
-                    />
+            {profile ? (
+              <button
+                onClick={() => setModal('profile')}
+                className="flex items-center gap-2.5 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-[1.02] cursor-pointer"
+              >
+                <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={34} />
+                <div className="text-left min-w-0">
+                  <div className="font-display text-sm font-extrabold text-[#2E1065] leading-tight truncate max-w-[110px] sm:max-w-[160px]">
+                    {profile.name}
+                  </div>
+                  <div className="flex items-center gap-2 mt-0.5">
+                    <span className="text-[11px] font-extrabold text-[#7548E8] tabular-nums">
+                      Ур. {playerLevel}
+                    </span>
+                    <div className="w-14 h-2 bg-white/80 rounded-full overflow-hidden border border-[#7548E8]/25">
+                      <div
+                        className="h-full bg-[#B7F542] rounded-full"
+                        style={{ width: `${playerXpPct}%` }}
+                      />
+                    </div>
                   </div>
                 </div>
-              </div>
-            </button>
+              </button>
+            ) : (
+              <button
+                onClick={() => {
+                  onClearAuthError();
+                  setModal('auth');
+                }}
+                className="flex items-center gap-2 bg-[#7548E8] hover:bg-[#6638DB] border-2 border-white/80 rounded-2xl px-4 py-2 text-white font-display font-black text-xs sm:text-sm shadow-[0_4px_0_#4A22B0] cursor-pointer"
+              >
+                <LogIn className="w-4 h-4 text-[#B7F542]" />
+                <span>{authReady ? 'Войти / Регистрация' : 'Загрузка...'}</span>
+              </button>
+            )}
 
             {myTeam && (
               <button
                 onClick={() => onOpenTeams('manage')}
-                className="hidden md:flex items-center gap-2 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-[1.02] cursor-pointer"
+                className="hidden md:flex items-center gap-2 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
               >
                 <span
                   className="w-3.5 h-3.5 rounded-md border border-black/15"
@@ -286,60 +346,69 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             )}
           </div>
 
-          {/* Top-Right: Coins + Music + Sound + Settings + Profile */}
+          {/* Top-Right */}
           <div className="flex items-center gap-2">
-            {/* Coins Counter */}
-            <button
-              onClick={() => setModal('rewards')}
-              title="Награды и монеты"
-              className="flex items-center gap-2 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3.5 py-2 shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-[1.03] active:translate-y-0.5 cursor-pointer"
-            >
-              <Coin3DIcon size={24} />
-              <span className="font-mono font-extrabold text-sm sm:text-base text-[#2E1065] tabular-nums">
-                {coins.toLocaleString('ru-RU')}
-              </span>
-            </button>
+            {incomingInvites.length > 0 && (
+              <button
+                onClick={() => setModal('invites')}
+                className="h-11 px-3 rounded-2xl bg-[#FFB83D] border-2 border-white text-[#3B1805] font-display font-black text-xs flex items-center gap-1.5 shadow-[0_4px_0_#C97C10] cursor-pointer animate-bounce"
+              >
+                <Mail className="w-4 h-4" />
+                <span>Приглашения ({incomingInvites.length})</span>
+              </button>
+            )}
 
-            {/* Sound */}
+            {profile && (
+              <button
+                onClick={() => setModal('profile')}
+                title="Ваши баллы"
+                className="flex items-center gap-2 bg-[#F5E8D0]/[0.94] border-2 border-white/80 rounded-2xl px-3.5 py-2 shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
+              >
+                <Coin3DIcon size={24} />
+                <span className="font-mono font-extrabold text-sm sm:text-base text-[#2E1065] tabular-nums">
+                  {profile.points.toLocaleString('ru-RU')}
+                </span>
+              </button>
+            )}
+
             <button
               onClick={handleToggleSound}
               title={soundMuted ? 'Включить звуки' : 'Выключить звуки'}
-              className={`w-11 h-11 rounded-2xl border-2 border-white/80 flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-105 active:translate-y-0.5 cursor-pointer ${
-                soundMuted
-                  ? 'bg-[#777B87] text-white'
-                  : 'bg-[#F5E8D0]/[0.94] text-[#7548E8]'
+              className={`w-11 h-11 rounded-2xl border-2 border-white/80 flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer ${
+                soundMuted ? 'bg-[#777B87] text-white' : 'bg-[#F5E8D0]/[0.94] text-[#7548E8]'
               }`}
             >
               {soundMuted ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
             </button>
 
-            {/* Music */}
             <button
               onClick={handleToggleMusic}
               title={musicOn ? 'Выключить музыку' : 'Включить музыку'}
-              className={`w-11 h-11 rounded-2xl border-2 border-white/80 flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-105 active:translate-y-0.5 cursor-pointer ${
-                musicOn
-                  ? 'bg-[#B7F542] text-[#7548E8]'
-                  : 'bg-[#F5E8D0]/[0.94] text-[#7548E8]'
+              className={`w-11 h-11 rounded-2xl border-2 border-white/80 flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer ${
+                musicOn ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-[#F5E8D0]/[0.94] text-[#7548E8]'
               }`}
             >
               <Music className="w-5 h-5" />
             </button>
 
-            {/* Settings */}
             <button
               onClick={() => setModal('settings')}
               title="Настройки"
-              className="w-11 h-11 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 text-[#7548E8] flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-105 active:translate-y-0.5 cursor-pointer"
+              className="w-11 h-11 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white/80 text-[#7548E8] flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
             >
               <Settings className="w-5 h-5" />
             </button>
 
-            {/* Profile */}
             <button
-              onClick={() => setModal('profile')}
-              title="Профиль игрока"
-              className="w-11 h-11 rounded-2xl bg-[#7548E8] hover:bg-[#6638DB] border-2 border-white/70 text-white flex items-center justify-center shadow-[0_4px_0_#4A22B0] transition-transform hover:scale-105 active:translate-y-0.5 cursor-pointer"
+              onClick={() => {
+                if (profile) setModal('profile');
+                else {
+                  onClearAuthError();
+                  setModal('auth');
+                }
+              }}
+              title={profile ? 'Профиль игрока' : 'Войти'}
+              className="w-11 h-11 rounded-2xl bg-[#7548E8] border-2 border-white/70 text-white flex items-center justify-center shadow-[0_4px_0_#4A22B0] cursor-pointer"
             >
               <User className="w-5 h-5" />
             </button>
@@ -347,14 +416,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </header>
 
-      {/* CENTER HERO VIEWPORT (Unobstructed view of the 3D Tower + Action Cluster anchored cleanly below) */}
+      {/* CENTER HERO ACTION CLUSTER */}
       <main className="relative z-10 flex-1 flex flex-col justify-end items-center px-4 pb-3 pt-28 sm:pt-36 pointer-events-none">
         <div className="w-full max-w-[980px] flex flex-col items-center gap-3.5 pointer-events-auto">
-          {/* Primary Main CTA: Large Lime 3D Button with Purple Text */}
           <button
             onClick={() => {
               soundEngine.playPlace(false);
-              onPlaySlingshot();
+              requireAuthThen(onPlaySlingshot);
             }}
             className="animate-play-pulse w-full max-w-[340px] sm:max-w-[380px] py-4 sm:py-4.5 px-8 rounded-3xl bg-gradient-to-b from-[#CAFA66] to-[#B7F542] border-2 border-white/90 shadow-[0_7px_0_#7EB81B,0_14px_28px_rgba(30,16,66,0.28)] flex items-center justify-center gap-3.5 cursor-pointer transition-all"
           >
@@ -364,14 +432,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </span>
           </button>
 
-          {/* 4 Secondary 3D Arcade Buttons */}
           <div className="w-full grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
             <button
               onClick={() => {
                 soundEngine.playPlace(false);
-                onOpenTeams('create');
+                requireAuthThen(() => onOpenTeams('create'));
               }}
-              className="group rounded-2xl bg-gradient-to-b from-[#FFCA63] to-[#FFB83D] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#C97C10,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] active:shadow-[0_2px_0_#C97C10] transition-all flex items-center gap-2.5 cursor-pointer"
+              className="rounded-2xl bg-gradient-to-b from-[#FFCA63] to-[#FFB83D] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#C97C10,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer"
             >
               <Icon3DCreateRoom />
               <span className="font-display text-xs sm:text-sm font-extrabold text-[#3B1805] text-left leading-tight">
@@ -382,9 +449,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               onClick={() => {
                 soundEngine.playPlace(false);
-                onOpenTeams('teams');
+                requireAuthThen(() => onOpenTeams('teams'));
               }}
-              className="group rounded-2xl bg-gradient-to-b from-[#8A61F0] to-[#7548E8] border-2 border-white/75 px-3.5 py-3 shadow-[0_5px_0_#4C24B5,0_10px_20px_rgba(30,16,66,0.22)] hover:scale-[1.03] active:translate-y-[3px] active:shadow-[0_2px_0_#4C24B5] transition-all flex items-center gap-2.5 cursor-pointer"
+              className="rounded-2xl bg-gradient-to-b from-[#8A61F0] to-[#7548E8] border-2 border-white/75 px-3.5 py-3 shadow-[0_5px_0_#4C24B5,0_10px_20px_rgba(30,16,66,0.22)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer"
             >
               <Icon3DJoinRoom />
               <span className="font-display text-xs sm:text-sm font-extrabold text-white text-left leading-tight">
@@ -395,9 +462,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               onClick={() => {
                 soundEngine.playPlace(true);
-                onQuickSandbox();
+                requireAuthThen(onQuickSandbox);
               }}
-              className="group rounded-2xl bg-gradient-to-b from-[#66D8E6] to-[#48C9D8] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#208C9B,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] active:shadow-[0_2px_0_#208C9B] transition-all flex items-center gap-2.5 cursor-pointer"
+              className="rounded-2xl bg-gradient-to-b from-[#66D8E6] to-[#48C9D8] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#208C9B,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer"
             >
               <Icon3DSandbox />
               <span className="font-display text-xs sm:text-sm font-extrabold text-[#161038] text-left leading-tight">
@@ -408,9 +475,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <button
               onClick={() => {
                 soundEngine.playPlace(false);
-                onOpenCityMap();
+                requireAuthThen(onOpenCityMap);
               }}
-              className="group rounded-2xl bg-gradient-to-b from-[#FAF0DD] to-[#F5E8D0] border-2 border-white/90 px-3.5 py-3 shadow-[0_5px_0_#CBB389,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] active:shadow-[0_2px_0_#CBB389] transition-all flex items-center gap-2.5 cursor-pointer"
+              className="rounded-2xl bg-gradient-to-b from-[#FAF0DD] to-[#F5E8D0] border-2 border-white/90 px-3.5 py-3 shadow-[0_5px_0_#CBB389,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer"
             >
               <Icon3DFriends />
               <span className="font-display text-xs sm:text-sm font-extrabold text-[#7548E8] text-left leading-tight">
@@ -421,59 +488,28 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         </div>
       </main>
 
-      {/* BOTTOM SECTION: Milky Panels (Daily Quests, Rewards, Achievements, Collection, Recent Results + Friends Online) */}
+      {/* BOTTOM SECTION: Real Teams Stats & Registered Players Online (Zero Fake Players) */}
       <section className="relative z-10 w-full px-3 sm:px-6 pb-4">
         <div className="max-w-[1360px] mx-auto grid grid-cols-1 lg:grid-cols-12 gap-3 items-stretch">
-          {/* 5 Interactive Bottom Feature Cards */}
-          <div className="lg:col-span-8 bg-[#F5E8D0]/[0.94] border-2 border-white/85 rounded-3xl p-2.5 sm:p-3 shadow-[0_6px_0_rgba(117,72,232,0.18)] grid grid-cols-2 sm:grid-cols-5 gap-2">
+          <div className="lg:col-span-7 bg-[#F5E8D0]/[0.94] border-2 border-white/85 rounded-3xl p-2.5 sm:p-3 shadow-[0_6px_0_rgba(117,72,232,0.18)] grid grid-cols-2 sm:grid-cols-4 gap-2">
             <button
-              onClick={() => setModal('daily')}
-              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 shadow-[0_3px_0_rgba(117,72,232,0.12)] hover:scale-[1.02] active:translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between gap-1.5"
-            >
-              <div className="flex items-center justify-between">
-                <Target className="w-5 h-5 text-[#D95B4D]" />
-                <span className="font-mono text-[11px] font-extrabold text-[#7548E8] tabular-nums">
-                  2/3
-                </span>
-              </div>
-              <span className="font-display text-xs font-extrabold text-[#2E1065] leading-snug">
-                Ежедневные задания
-              </span>
-            </button>
-
-            <button
-              onClick={() => setModal('rewards')}
-              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 shadow-[0_3px_0_rgba(117,72,232,0.12)] hover:scale-[1.02] active:translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between gap-1.5"
-            >
-              <div className="flex items-center justify-between">
-                <Gift className="w-5 h-5 text-[#FFB83D]" />
-                <span className="font-mono text-[11px] font-extrabold text-[#059669] tabular-nums">
-                  +200
-                </span>
-              </div>
-              <span className="font-display text-xs font-extrabold text-[#2E1065] leading-snug">
-                Награды дня
-              </span>
-            </button>
-
-            <button
-              onClick={() => setModal('achievements')}
-              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 shadow-[0_3px_0_rgba(117,72,232,0.12)] hover:scale-[1.02] active:translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between gap-1.5"
+              onClick={() => requireAuthThen(() => onOpenTeams('teams'))}
+              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 cursor-pointer flex flex-col justify-between gap-1.5"
             >
               <div className="flex items-center justify-between">
                 <Award className="w-5 h-5 text-[#7548E8]" />
                 <span className="font-mono text-[11px] font-extrabold text-[#7548E8] tabular-nums">
-                  2/4
+                  {city.teams.length}
                 </span>
               </div>
               <span className="font-display text-xs font-extrabold text-[#2E1065] leading-snug">
-                Достижения
+                Команды онлайн
               </span>
             </button>
 
             <button
               onClick={() => setModal('collection')}
-              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 shadow-[0_3px_0_rgba(117,72,232,0.12)] hover:scale-[1.02] active:translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between gap-1.5"
+              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 cursor-pointer flex flex-col justify-between gap-1.5"
             >
               <div className="flex items-center justify-between">
                 <Layers className="w-5 h-5 text-[#A96D43]" />
@@ -488,92 +524,377 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
             <button
               onClick={() => setModal('results')}
-              className="col-span-2 sm:col-span-1 rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 shadow-[0_3px_0_rgba(117,72,232,0.12)] hover:scale-[1.02] active:translate-y-0.5 transition-all cursor-pointer flex flex-col justify-between gap-1.5"
+              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 cursor-pointer flex flex-col justify-between gap-1.5"
             >
               <div className="flex items-center justify-between">
                 <History className="w-5 h-5 text-[#48C9D8]" />
                 <span className="font-mono text-[11px] font-extrabold text-[#7548E8] tabular-nums">
-                  8.4 м
+                  {city.teams.filter((t) => t.completedHouse).length} дом.
                 </span>
               </div>
               <span className="font-display text-xs font-extrabold text-[#2E1065] leading-snug">
-                Последние игры
+                Постройки города
+              </span>
+            </button>
+
+            <button
+              onClick={() => requireAuthThen(() => onOpenTeams('leaderboard'))}
+              className="rounded-2xl bg-white/75 hover:bg-white p-2.5 text-left border border-[#7548E8]/15 cursor-pointer flex flex-col justify-between gap-1.5"
+            >
+              <div className="flex items-center justify-between">
+                <ShieldCheck className="w-5 h-5 text-[#059669]" />
+                <span className="font-mono text-[11px] font-extrabold text-[#059669] tabular-nums">
+                  Топ
+                </span>
+              </div>
+              <span className="font-display text-xs font-extrabold text-[#2E1065] leading-snug">
+                Рейтинг команд
               </span>
             </button>
           </div>
 
-          {/* Friends Online Panel */}
-          <div className="lg:col-span-4 bg-[#F5E8D0]/[0.94] border-2 border-white/85 rounded-3xl px-4 py-3 shadow-[0_6px_0_rgba(117,72,232,0.18)] flex flex-col justify-between gap-2">
+          {/* Registered Real Players Panel */}
+          <div className="lg:col-span-5 bg-[#F5E8D0]/[0.94] border-2 border-white/85 rounded-3xl px-4 py-3 shadow-[0_6px_0_rgba(117,72,232,0.18)] flex flex-col justify-between gap-2">
             <div className="flex items-center justify-between gap-2">
               <span className="font-display text-xs font-black tracking-wide text-[#7548E8] uppercase">
-                Друзья онлайн · {friends.filter((f) => f.online).length}
+                Игроки ({isAuthenticated ? `${onlineCount} в сети` : 'Войдите для просмотра'})
               </span>
               <button
                 onClick={handleCopyInviteLink}
-                className="px-2.5 py-1 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] text-[#7548E8] font-display text-[11px] font-extrabold shadow-[0_2px_0_#7EB81B] flex items-center gap-1 cursor-pointer active:translate-y-0.5"
+                className="px-2.5 py-1 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] text-[#7548E8] font-display text-[11px] font-extrabold shadow-[0_2px_0_#7EB81B] flex items-center gap-1 cursor-pointer"
               >
                 <UserPlus className="w-3.5 h-3.5" />
-                <span>Пригласить</span>
+                <span>Позвать по ссылке</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-2 overflow-x-auto thin-scroll pb-0.5">
-              {friends.map((fr) => (
-                <button
-                  key={fr.id}
-                  onClick={() => handleInviteFriend(fr.id, fr.name)}
-                  title={`${fr.name} (${fr.status}) — нажми, чтобы позвать`}
-                  className="flex items-center gap-2 bg-white/80 hover:bg-white rounded-2xl px-2.5 py-1.5 border border-[#7548E8]/15 shrink-0 cursor-pointer transition-transform hover:scale-[1.03]"
-                >
-                  <div className="relative">
-                    <PlayerAvatar avatarId={fr.avatarId} color={fr.color} size={30} />
-                    <span
-                      className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
-                        fr.online ? 'bg-[#68D33B]' : 'bg-[#777B87]'
-                      }`}
-                    />
-                  </div>
-                  <div className="text-left">
-                    <div className="font-display text-xs font-extrabold text-[#2E1065] leading-none">
-                      {fr.name}
-                    </div>
-                    <div className="text-[10px] font-semibold text-slate-500 mt-0.5">
-                      {fr.invited ? 'Приглашён' : fr.status}
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
+            {!isAuthenticated ? (
+              <p className="text-xs text-slate-600">
+                Войдите или зарегистрируйтесь, чтобы видеть других игроков и приглашать друзей в команду.
+              </p>
+            ) : otherPlayers.length === 0 ? (
+              <p className="text-xs text-slate-600">
+                Пока вы первый игрок в сети — отправьте ссылку друзьям, чтобы строить вместе!
+              </p>
+            ) : (
+              <div className="flex items-center gap-2 overflow-x-auto thin-scroll pb-0.5">
+                {otherPlayers.map((op) => {
+                  const invited = invitedUids.includes(op.uid);
+                  return (
+                    <button
+                      key={op.uid}
+                      onClick={() => handleInviteRegisteredPlayer(op)}
+                      title={`${op.displayName} — нажми, чтобы пригласить в свою команду`}
+                      className="flex items-center gap-2 bg-white/85 hover:bg-white rounded-2xl px-2.5 py-1.5 border border-[#7548E8]/15 shrink-0 cursor-pointer"
+                    >
+                      <div className="relative">
+                        <PlayerAvatar avatarId={op.avatarId} color={op.color} size={30} />
+                        <span
+                          className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-white ${
+                            op.online ? 'bg-[#68D33B]' : 'bg-[#777B87]'
+                          }`}
+                        />
+                      </div>
+                      <div className="text-left">
+                        <div className="font-display text-xs font-extrabold text-[#2E1065] leading-none">
+                          {op.displayName}
+                        </div>
+                        <div className="text-[10px] font-semibold text-slate-500 mt-0.5">
+                          {invited ? 'Приглашён' : op.online ? 'В сети' : 'Не в сети'}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </section>
 
-      {/* INTERACTIVE MODALS */}
-      {modal && (
+      {/* AUTH OR GOOGLE PROFILE SETUP MODAL */}
+      {(modal === 'auth' || needsProfileSetup) && (
+        <div className="fixed inset-0 z-50 bg-[#1B1038]/65 flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden my-auto">
+            <div className="bg-[#7548E8] px-6 py-4 flex items-center justify-between text-white">
+              <div>
+                <h2 className="font-display text-xl font-black">
+                  {needsProfileSetup ? 'Завершите профиль строителя' : 'Аккаунт игрока «Стройка»'}
+                </h2>
+                <p className="text-xs text-white/85">
+                  Новые игроки начинают со 100 баллами
+                </p>
+              </div>
+              {!needsProfileSetup && (
+                <button
+                  onClick={() => setModal(null)}
+                  className="w-8 h-8 rounded-xl bg-white/20 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+
+            <div className="p-6 space-y-4 max-h-[78vh] overflow-y-auto thin-scroll">
+              {authError && (
+                <div className="p-3 rounded-2xl bg-rose-100 border border-rose-300 text-xs font-bold text-rose-800">
+                  {authError}
+                </div>
+              )}
+
+              {needsProfileSetup ? (
+                <form onSubmit={handleCompleteGoogleSubmit} className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                      Имя или никнейм (от 2 символов)
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={2}
+                      maxLength={24}
+                      value={regName}
+                      onChange={(e) => setRegName(e.target.value)}
+                      placeholder="Например: Максим"
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                      Возраст (6–120)
+                    </label>
+                    <input
+                      type="number"
+                      required
+                      min={6}
+                      max={120}
+                      value={regAge}
+                      onChange={(e) => setRegAge(e.target.value)}
+                      className="w-full px-3.5 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-sm"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={authBusy}
+                    className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                  >
+                    {authBusy ? 'Сохранение...' : 'Начать игру (+100 баллов)'}
+                  </button>
+                </form>
+              ) : (
+                <>
+                  <div className="flex gap-1.5 bg-white/80 p-1 rounded-2xl">
+                    <button
+                      onClick={() => {
+                        onClearAuthError();
+                        setAuthTab('register');
+                      }}
+                      className={`flex-1 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                        authTab === 'register' ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
+                      }`}
+                    >
+                      Регистрация
+                    </button>
+                    <button
+                      onClick={() => {
+                        onClearAuthError();
+                        setAuthTab('login');
+                      }}
+                      className={`flex-1 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                        authTab === 'login' ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
+                      }`}
+                    >
+                      Вход
+                    </button>
+                  </div>
+
+                  {authTab === 'register' ? (
+                    <form onSubmit={handleRegisterSubmit} className="space-y-3">
+                      <div className="grid grid-cols-3 gap-2">
+                        <div className="col-span-2">
+                          <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                            Имя / Никнейм
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            minLength={2}
+                            maxLength={24}
+                            value={regName}
+                            onChange={(e) => setRegName(e.target.value)}
+                            placeholder="Иван"
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                            Возраст
+                          </label>
+                          <input
+                            type="number"
+                            required
+                            min={6}
+                            max={120}
+                            value={regAge}
+                            onChange={(e) => setRegAge(e.target.value)}
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Email
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={regEmail}
+                          onChange={(e) => setRegEmail(e.target.value)}
+                          placeholder="name@example.com"
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Пароль (мин. 6 символов)
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          minLength={6}
+                          value={regPassword}
+                          onChange={(e) => setRegPassword(e.target.value)}
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        />
+                      </div>
+                      <div>
+                        <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
+                          Аватар и цвет блоков
+                        </span>
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex gap-1">
+                            {AVATARS.map((av) => (
+                              <button
+                                type="button"
+                                key={av.id}
+                                onClick={() => setRegAvatar(av.id)}
+                                className={`p-1 rounded-xl border-2 cursor-pointer ${
+                                  regAvatar === av.id ? 'border-[#7548E8] bg-white' : 'border-transparent'
+                                }`}
+                              >
+                                <PlayerAvatar avatarId={av.id} color={regColor} size={26} />
+                              </button>
+                            ))}
+                          </div>
+                          <div className="flex gap-1">
+                            {PLAYER_COLORS.slice(0, 4).map((c) => (
+                              <button
+                                type="button"
+                                key={c}
+                                onClick={() => setRegColor(c)}
+                                className={`w-5 h-5 rounded-full cursor-pointer ${
+                                  regColor === c ? 'ring-2 ring-[#7548E8]' : ''
+                                }`}
+                                style={{ backgroundColor: c }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={authBusy}
+                        className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                      >
+                        {authBusy ? 'Регистрация...' : 'Создать аккаунт (+100 баллов)'}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleLoginSubmit} className="space-y-3">
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Email
+                        </label>
+                        <input
+                          type="email"
+                          required
+                          value={loginEmail}
+                          onChange={(e) => setLoginEmail(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Пароль
+                        </label>
+                        <input
+                          type="password"
+                          required
+                          value={loginPassword}
+                          onChange={(e) => setLoginPassword(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={authBusy}
+                        className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                      >
+                        {authBusy ? 'Вход...' : 'Войти'}
+                      </button>
+                    </form>
+                  )}
+
+                  <div className="relative flex items-center py-1">
+                    <div className="flex-grow border-t border-[#7548E8]/20" />
+                    <span className="px-3 text-[11px] font-bold text-slate-500">или</span>
+                    <div className="flex-grow border-t border-[#7548E8]/20" />
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={authBusy}
+                    onClick={async () => {
+                      try {
+                        await onLoginGoogle();
+                        setModal(null);
+                      } catch {
+                        // handled
+                      }
+                    }}
+                    className="w-full py-2.5 rounded-2xl bg-white hover:bg-slate-50 border-2 border-[#7548E8]/25 text-[#2E1065] font-display font-extrabold text-sm cursor-pointer"
+                  >
+                    Войти через Google
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OTHER MODALS (Settings, Profile, Collection, Results, Invites) */}
+      {modal && modal !== 'auth' && (
         <div className="fixed inset-0 z-50 bg-[#1B1038]/55 flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-xl w-full shadow-[0_14px_0_#542DC2,0_24px_48px_rgba(0,0,0,0.35)] overflow-hidden my-auto">
-            {/* Modal Header */}
-            <div className="bg-[#7548E8] px-6 py-4 flex items-center justify-between gap-4 border-b-2 border-white/40">
-              <h2 className="font-display text-xl font-black text-white tracking-wide">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-xl w-full shadow-2xl overflow-hidden my-auto">
+            <div className="bg-[#7548E8] px-6 py-4 flex items-center justify-between gap-4 text-white">
+              <h2 className="font-display text-xl font-black">
                 {modal === 'settings' && 'Настройки игры'}
-                {modal === 'profile' && 'Профиль строителя'}
-                {modal === 'daily' && 'Ежедневные задания'}
-                {modal === 'rewards' && 'Награды дня'}
-                {modal === 'achievements' && 'Достижения'}
+                {modal === 'profile' && 'Профиль игрока'}
                 {modal === 'collection' && 'Коллекция элементов'}
-                {modal === 'results' && 'Статистика команд'}
+                {modal === 'results' && 'Постройки города'}
+                {modal === 'invites' && 'Приглашения в команды'}
               </h2>
               <button
                 onClick={() => setModal(null)}
-                className="w-9 h-9 rounded-xl bg-white/20 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
             <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto thin-scroll">
-
-              {/* SETTINGS */}
               {modal === 'settings' && (
                 <div className="space-y-3">
                   <div className="bg-white/85 rounded-2xl p-4 flex items-center justify-between">
@@ -607,9 +928,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       Качество 3D-сцены
                     </span>
                     <button
-                      onClick={() =>
-                        setGraphicsQuality((q) => (q === 'high' ? 'balanced' : 'high'))
-                      }
+                      onClick={() => setGraphicsQuality((q) => (q === 'high' ? 'balanced' : 'high'))}
                       className="px-4 py-1.5 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-xs cursor-pointer"
                     >
                       {graphicsQuality === 'high' ? 'Высокое' : 'Сбалансированное'}
@@ -618,62 +937,88 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </div>
               )}
 
-              {/* PROFILE */}
-              {modal === 'profile' && (
+              {modal === 'profile' && profile && (
                 <div className="space-y-4">
-                  <div className="flex items-center gap-4 bg-white/80 rounded-2xl p-4">
-                    <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={56} />
-                    <div>
-                      <div className="font-display font-black text-lg text-[#2E1065]">
-                        {profile.name}
-                      </div>
-                      <div className="text-xs font-bold text-[#7548E8]">
-                        Уровень {playerLevel} · {coins} монет
+                  <div className="flex items-center justify-between gap-4 bg-white/85 rounded-2xl p-4">
+                    <div className="flex items-center gap-3">
+                      <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={52} />
+                      <div>
+                        <div className="font-display font-black text-lg text-[#2E1065]">
+                          {profile.name} ({profile.age} л.)
+                        </div>
+                        <div className="text-xs font-bold text-[#7548E8]">
+                          {profile.email} · {profile.points} баллов
+                        </div>
                       </div>
                     </div>
+                    <button
+                      onClick={async () => {
+                        await onLogout();
+                        setModal(null);
+                      }}
+                      className="px-3 py-2 rounded-xl bg-rose-100 text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Выйти</span>
+                    </button>
                   </div>
-                  <div>
-                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                      Имя игрока
-                    </label>
-                    <input
-                      type="text"
-                      value={profile.name}
-                      onChange={(e) =>
-                        onUpdateProfile({ ...profile, name: e.target.value.slice(0, 20) })
-                      }
-                      className="w-full px-4 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/25 font-bold text-sm focus:outline-none focus:border-[#7548E8]"
-                    />
+
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="col-span-2">
+                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                        Имя игрока
+                      </label>
+                      <input
+                        type="text"
+                        value={editName}
+                        maxLength={24}
+                        onChange={(e) => setEditName(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                        Возраст
+                      </label>
+                      <input
+                        type="number"
+                        min={6}
+                        max={120}
+                        value={editAge}
+                        onChange={(e) => setEditAge(e.target.value)}
+                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-sm"
+                      />
+                    </div>
                   </div>
+
                   <div>
-                    <span className="block text-xs font-extrabold text-[#2E1065] mb-2">
-                      Выбор аватара
+                    <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
+                      Аватар
                     </span>
                     <div className="grid grid-cols-6 gap-2">
                       {AVATARS.map((av) => (
                         <button
                           key={av.id}
-                          onClick={() => onUpdateProfile({ ...profile, avatarId: av.id })}
+                          onClick={() => onUpdateProfile({ avatarId: av.id })}
                           className={`p-1.5 rounded-xl border-2 flex items-center justify-center cursor-pointer ${
-                            profile.avatarId === av.id
-                              ? 'bg-white border-[#7548E8]'
-                              : 'bg-white/60 border-transparent'
+                            profile.avatarId === av.id ? 'bg-white border-[#7548E8]' : 'bg-white/60 border-transparent'
                           }`}
                         >
-                          <PlayerAvatar avatarId={av.id} color={profile.color} size={34} />
+                          <PlayerAvatar avatarId={av.id} color={profile.color} size={32} />
                         </button>
                       ))}
                     </div>
                   </div>
+
                   <div>
-                    <span className="block text-xs font-extrabold text-[#2E1065] mb-2">
+                    <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
                       Фирменный цвет блоков
                     </span>
                     <div className="flex items-center gap-2.5 flex-wrap">
                       {PLAYER_COLORS.map((clr) => (
                         <button
                           key={clr}
-                          onClick={() => onUpdateProfile({ ...profile, color: clr })}
+                          onClick={() => onUpdateProfile({ color: clr })}
                           className={`w-8 h-8 rounded-full cursor-pointer ${
                             profile.color === clr ? 'ring-3 ring-[#7548E8] ring-offset-2' : ''
                           }`}
@@ -682,106 +1027,62 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       ))}
                     </div>
                   </div>
+
+                  <button
+                    onClick={async () => {
+                      await onUpdateProfile({ name: editName, age: Number(editAge) });
+                      showToast('Профиль обновлён!');
+                      setModal(null);
+                    }}
+                    className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                  >
+                    Сохранить изменения
+                  </button>
                 </div>
               )}
 
-              {/* DAILY TASKS */}
-              {modal === 'daily' && (
-                <div className="space-y-2.5">
-                  {DAILY_TASKS.map((dt) => {
-                    const claimed = claimedIds.includes(dt.id);
-                    return (
+              {modal === 'invites' && (
+                <div className="space-y-3">
+                  {incomingInvites.length === 0 ? (
+                    <p className="text-xs text-slate-600">Активных приглашений нет.</p>
+                  ) : (
+                    incomingInvites.map((inv) => (
                       <div
-                        key={dt.id}
-                        className="bg-white/85 rounded-2xl p-3.5 flex items-center justify-between gap-3"
+                        key={inv.id}
+                        className="bg-white/90 rounded-2xl p-4 flex items-center justify-between gap-3"
                       >
                         <div>
-                          <div className="font-display font-extrabold text-sm text-[#2E1065]">
-                            {dt.title}
+                          <div className="font-display font-black text-sm text-[#2E1065]">
+                            Команда «{inv.teamName}»
                           </div>
-                          <div className="text-xs text-slate-600">{dt.desc}</div>
+                          <div className="text-xs text-slate-600">
+                            От игрока {inv.fromName} · Позиция: {inv.slingshotSlotId}
+                          </div>
                         </div>
-                        {dt.ready ? (
+                        <div className="flex gap-1.5">
                           <button
-                            onClick={() => handleClaimReward(dt.id, dt.reward)}
-                            disabled={claimed}
-                            className={`px-3.5 py-2 rounded-xl font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer shrink-0 ${
-                              claimed
-                                ? 'bg-slate-200 text-slate-500'
-                                : 'bg-[#B7F542] text-[#7548E8] shadow-[0_3px_0_#7EB81B]'
-                            }`}
+                            onClick={async () => {
+                              await onRespondInvite(inv, true);
+                              setModal(null);
+                              showToast(`Вы вступили в команду «${inv.teamName}»!`);
+                            }}
+                            className="px-3 py-1.5 rounded-xl bg-[#B7F542] text-[#7548E8] font-display font-black text-xs cursor-pointer"
                           >
-                            {claimed ? <Check className="w-3.5 h-3.5" /> : <Coin3DIcon size={16} />}
-                            <span>{claimed ? 'Получено' : `+${dt.reward}`}</span>
+                            Принять
                           </button>
-                        ) : (
-                          <span className="font-mono text-xs font-bold text-[#7548E8] tabular-nums">
-                            {dt.progress}
-                          </span>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-
-              {/* REWARDS */}
-              {modal === 'rewards' && (
-                <div className="space-y-3">
-                  <div className="bg-white/85 rounded-2xl p-4 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <Coin3DIcon size={34} />
-                      <div>
-                        <div className="font-display font-extrabold text-sm text-[#2E1065]">
-                          Бонус за вход сегодня
+                          <button
+                            onClick={() => onRespondInvite(inv, false)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-100 text-[#D95B4D] font-display font-bold text-xs cursor-pointer"
+                          >
+                            Отклонить
+                          </button>
                         </div>
-                        <div className="text-xs text-slate-600">Заходите каждый день за новыми блоками</div>
                       </div>
-                    </div>
-                    <button
-                      onClick={() => handleClaimReward('daily_login', 200)}
-                      disabled={claimedIds.includes('daily_login')}
-                      className={`px-4 py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
-                        claimedIds.includes('daily_login')
-                          ? 'bg-slate-200 text-slate-500'
-                          : 'bg-[#FFB83D] text-[#3B1805] shadow-[0_3px_0_#C97C10]'
-                      }`}
-                    >
-                      {claimedIds.includes('daily_login') ? 'Забрано' : 'Забрать +200'}
-                    </button>
-                  </div>
+                    ))
+                  )}
                 </div>
               )}
 
-              {/* ACHIEVEMENTS */}
-              {modal === 'achievements' && (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                  {ACHIEVEMENTS_LIST.map((ach) => (
-                    <div
-                      key={ach.id}
-                      className={`rounded-2xl p-3.5 border-2 ${
-                        ach.unlocked
-                          ? 'bg-white border-[#B7F542]'
-                          : 'bg-white/55 border-white/70 opacity-75'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2 mb-1">
-                        <Award
-                          className={`w-4 h-4 ${
-                            ach.unlocked ? 'text-[#7548E8]' : 'text-slate-400'
-                          }`}
-                        />
-                        <span className="font-display font-extrabold text-sm text-[#2E1065]">
-                          {ach.title}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600">{ach.desc}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* COLLECTION */}
               {modal === 'collection' && (
                 <div className="space-y-4">
                   <div>
@@ -803,69 +1104,50 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       ))}
                     </div>
                   </div>
-                  <div>
-                    <div className="text-xs font-extrabold text-[#7548E8] mb-2">
-                      Строительные элементы для рогатки ({BUILDING_ELEMENTS.length})
-                    </div>
-                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                      {BUILDING_ELEMENTS.map((s) => (
-                        <div
-                          key={s.id}
-                          className="bg-white/85 rounded-xl p-2.5 flex flex-col items-center gap-1 text-center"
-                        >
-                          <span className="text-xs font-extrabold text-[#2E1065] leading-tight">
-                            {s.name}
-                          </span>
-                          <span className="text-[10px] font-mono text-[#7548E8]">
-                            {s.initialStock} шт.
-                          </span>
-                        </div>
-                      ))}
-                    </div>
+                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                    {BUILDING_ELEMENTS.map((s) => (
+                      <div
+                        key={s.id}
+                        className="bg-white/85 rounded-xl p-2.5 flex flex-col items-center gap-1 text-center"
+                      >
+                        <span className="text-xs font-extrabold text-[#2E1065] leading-tight">
+                          {s.name}
+                        </span>
+                        <span className="text-[10px] font-mono text-[#7548E8]">
+                          {s.initialStock} шт.
+                        </span>
+                      </div>
+                    ))}
                   </div>
                 </div>
               )}
 
-              {/* RECENT RESULTS */}
               {modal === 'results' && (
                 <div className="space-y-2.5">
-                  {(city?.teams ?? []).slice(0, 4).map((t) => (
-                    <div
-                      key={t.id}
-                      className="bg-white/85 rounded-2xl p-3.5 flex items-center justify-between gap-3"
-                    >
-                      <div>
-                        <div className="font-display font-extrabold text-sm text-[#2E1065]">
-                          {t.name}
-                        </div>
-                        <div className="text-xs text-slate-600">
-                          Участок #{t.plotIndex + 1} · {t.blocks.filter((b) => b.onPlot).length} бл.
-                        </div>
-                      </div>
-                      <span className="font-mono font-extrabold text-sm text-[#7548E8] tabular-nums">
-                        {t.score} очк.
-                      </span>
-                    </div>
-                  ))}
-                  {(!city || city.teams.length === 0) &&
-                    RECENT_MATCHES.map((rm) => (
+                  {city.teams.length === 0 ? (
+                    <p className="text-xs text-slate-600 text-center py-4">
+                      Команды ещё не созданы — создайте первую команду и начните стройку!
+                    </p>
+                  ) : (
+                    city.teams.map((t) => (
                       <div
-                        key={rm.id}
+                        key={t.id}
                         className="bg-white/85 rounded-2xl p-3.5 flex items-center justify-between gap-3"
                       >
                         <div>
                           <div className="font-display font-extrabold text-sm text-[#2E1065]">
-                            {rm.mode}
+                            {t.name}
                           </div>
                           <div className="text-xs text-slate-600">
-                            {rm.result} · Высота {rm.height}
+                            Участок #{t.plotIndex + 1} · {t.blocks.filter((b) => b.onPlot).length} бл.
                           </div>
                         </div>
                         <span className="font-mono font-extrabold text-sm text-[#7548E8] tabular-nums">
-                          +{rm.score} очк.
+                          {t.score} очк.
                         </span>
                       </div>
-                    ))}
+                    ))
+                  )}
                 </div>
               )}
             </div>

@@ -1,0 +1,243 @@
+{
+  "entities": {
+    "UserPrivate": {
+      "title": "UserPrivate",
+      "description": "Private user account profile containing PII (email, age) and personal points.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 120 },
+        "age": { "type": "number" },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "points": { "type": "number" },
+        "level": { "type": "number" },
+        "xp": { "type": "number" },
+        "role": { "type": "string", "enum": ["player", "admin"] },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "displayName", "email", "age", "avatarId", "color", "points", "role", "createdAt", "updatedAt"]
+    },
+    "PublicPlayer": {
+      "title": "PublicPlayer",
+      "description": "Public player card without PII for friend lists, invites, and online presence.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "points": { "type": "number" },
+        "teamId": { "type": "string", "maxLength": 64 },
+        "online": { "type": "boolean" },
+        "lastSeenAt": { "type": "object" },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "displayName", "avatarId", "color", "points", "online", "createdAt", "updatedAt"]
+    },
+    "Team": {
+      "title": "Team",
+      "description": "Construction team state including slingshot slots, active blueprint, build mode, materials, timer, and election.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "emblem": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "captainId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "openJoin": { "type": "boolean" },
+        "plotIndex": { "type": "number" },
+        "score": { "type": "number" },
+        "level": { "type": "number" },
+        "completedHouse": { "type": "boolean" },
+        "buildMode": { "type": "string", "enum": ["turn_based", "free"] },
+        "currentTurnPlayerId": { "type": "string", "maxLength": 128 },
+        "blueprintId": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "materials": { "type": "object" },
+        "slingshotSlots": { "type": "array" },
+        "timer": { "type": "object" },
+        "election": { "type": "object" },
+        "likes": { "type": "array" },
+        "votes": { "type": "array" },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "name", "emblem", "color", "captainId", "openJoin", "plotIndex", "score", "level", "completedHouse", "buildMode", "blueprintId", "materials", "slingshotSlots", "likes", "votes", "createdAt", "updatedAt"]
+    },
+    "TeamMember": {
+      "title": "TeamMember",
+      "description": "Member entry inside a team with assigned slingshot slot and personal match stats.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "role": { "type": "string", "enum": ["captain", "helper", "member"] },
+        "slingshotSlotId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "score": { "type": "number" },
+        "blocksLaunched": { "type": "number" },
+        "blocksOnPlot": { "type": "number" },
+        "accuracyHits": { "type": "number" },
+        "joinedAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "teamId", "name", "avatarId", "color", "role", "slingshotSlotId", "score", "blocksLaunched", "blocksOnPlot", "joinedAt", "updatedAt"]
+    },
+    "JoinRequest": {
+      "title": "JoinRequest",
+      "description": "Pending membership request from a registered player.",
+      "type": "object",
+      "properties": {
+        "playerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "captainId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "playerName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["playerId", "teamId", "captainId", "playerName", "avatarId", "color", "createdAt"]
+    },
+    "TeamInvite": {
+      "title": "TeamInvite",
+      "description": "Invitation sent by a captain/member to another registered player.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "toUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "teamName": { "type": "string", "minLength": 2, "maxLength": 32 },
+        "slingshotSlotId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["pending", "accepted", "declined"] },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "fromUid", "fromName", "toUid", "toName", "teamId", "teamName", "slingshotSlotId", "status", "createdAt", "updatedAt"]
+    },
+    "PlacedBlock": {
+      "title": "PlacedBlock",
+      "description": "3D physical block launched onto a team's construction plot.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "shapeId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "materialId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "position": { "type": "array" },
+        "quaternion": { "type": "array" },
+        "velocity": { "type": "array" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerName": { "type": "string", "minLength": 2, "maxLength": 24 },
+        "ownerColor": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "settled": { "type": "boolean" },
+        "onPlot": { "type": "boolean" },
+        "isFoundation": { "type": "boolean" },
+        "magnetLinks": { "type": "array" },
+        "blueprintSlotId": { "type": "string", "maxLength": 48 },
+        "accuracyBonus": { "type": "number" },
+        "createdAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["id", "teamId", "shapeId", "materialId", "position", "quaternion", "ownerId", "ownerName", "ownerColor", "settled", "onPlot", "createdAt", "updatedAt"]
+    },
+    "ScoreLog": {
+      "title": "ScoreLog",
+      "description": "Audit log entry for team or player point awards and deductions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "playerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "playerName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "delta": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "category": { "type": "string", "enum": ["accuracy", "blueprint", "timer_bonus", "timer_penalty", "shop", "launch", "dynamite", "election"] },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "teamId", "playerId", "playerName", "delta", "reason", "category", "createdAt"]
+    },
+    "ChatMessageDoc": {
+      "title": "ChatMessageDoc",
+      "description": "Team or city chat message.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "channel": { "type": "string", "enum": ["city", "team"] },
+        "teamId": { "type": "string", "maxLength": 64 },
+        "playerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "playerName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "playerColor": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "text": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "kind": { "type": "string", "enum": ["chat", "system", "achievement"] },
+        "createdAt": { "type": "object" }
+      },
+      "required": ["id", "channel", "playerId", "playerName", "playerColor", "avatarId", "text", "createdAt"]
+    },
+    "CityMeta": {
+      "title": "CityMeta",
+      "description": "Global city target houses configuration.",
+      "type": "object",
+      "properties": {
+        "targetHouses": { "type": "number" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["targetHouses", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivate" },
+      "description": "Private authenticated player profile with email, age, and points."
+    },
+    "/publicPlayers/{userId}": {
+      "schema": { "$ref": "#/entities/PublicPlayer" },
+      "description": "Public player roster card without PII."
+    },
+    "/teams/{teamId}": {
+      "schema": { "$ref": "#/entities/Team" },
+      "description": "Team configuration, blueprint, materials, timer, and election state."
+    },
+    "/teams/{teamId}/members/{memberId}": {
+      "schema": { "$ref": "#/entities/TeamMember" },
+      "description": "Active members and their slingshot slot assignments."
+    },
+    "/teams/{teamId}/joinRequests/{playerId}": {
+      "schema": { "$ref": "#/entities/JoinRequest" },
+      "description": "Incoming join requests awaiting captain approval."
+    },
+    "/teams/{teamId}/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/TeamInvite" },
+      "description": "Invites sent to registered players."
+    },
+    "/teams/{teamId}/blocks/{blockId}": {
+      "schema": { "$ref": "#/entities/PlacedBlock" },
+      "description": "3D physics blocks placed on the team construction plot."
+    },
+    "/teams/{teamId}/scoreLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ScoreLog" },
+      "description": "Points award and deduction history for the team."
+    },
+    "/teams/{teamId}/chat/{msgId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Real-time team chat messages."
+    },
+    "/cityChat/{msgId}": {
+      "schema": { "$ref": "#/entities/ChatMessageDoc" },
+      "description": "Global city-wide chat messages."
+    },
+    "/cityMeta/{docId}": {
+      "schema": { "$ref": "#/entities/CityMeta" },
+      "description": "Global city progress goal."
+    }
+  }
+}
