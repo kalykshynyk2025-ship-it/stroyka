@@ -58,12 +58,14 @@ import type {
   BlueprintSlot,
   BuildMode,
   ChatMessage,
+  ConnectionState,
   CustomBlueprint,
   DynamiteMode,
   MaterialId,
   MaterialStockKey,
   PlacedBlock3D,
   PlayerProfile,
+  PresenceStatus,
   ShapeId,
   SlingshotSlot,
   TeamData,
@@ -89,11 +91,29 @@ interface SlingshotArena3DProps {
   team: TeamData;
   player: PlayerProfile;
   isSpectating: boolean;
+  connectionState?: ConnectionState;
   teamChat: ChatMessage[];
   cityChat: ChatMessage[];
   onLaunchBlock: (block: PlacedBlock3D) => void;
-  onSyncBlocks: (teamId: string, blocks: PlacedBlock3D[]) => void;
+  onSyncBlocks: (teamId: string, blocks: PlacedBlock3D[]) => Promise<string[]> | void;
   onReclaimFallen: (teamId: string, blockId: string) => void;
+  onPublishPresence?: (
+    teamId: string,
+    state: {
+      slingshotSlotId: string;
+      status?: PresenceStatus;
+      position: [number, number, number];
+      lookYaw: number;
+      aiming: boolean;
+      pullRatio: number;
+      aimYawDeg: number;
+      aimPitchDeg: number;
+      heldShapeId?: string | null;
+      heldMaterialId?: MaterialId | null;
+      lastAction?: string | null;
+      immediate?: boolean;
+    },
+  ) => void;
   onAcquireDynamiteLock: (
     teamId: string,
     params: {
@@ -259,15 +279,177 @@ function buildQuadcopterDroneGroup(): THREE.Group {
   return drone;
 }
 
+function createAvatarOverheadSprite(
+  displayName: string,
+  role: string,
+  status: PresenceStatus,
+  accentColor: string,
+  lastAction?: string,
+): { sprite: THREE.Sprite; texture: THREE.CanvasTexture; material: THREE.SpriteMaterial } {
+  const canvas = document.createElement('canvas');
+  canvas.width = 440;
+  canvas.height = 136;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Pill plate
+  const r = 24;
+  ctx.fillStyle = 'rgba(24, 16, 56, 0.88)';
+  ctx.beginPath();
+  ctx.moveTo(r, 10);
+  ctx.lineTo(430 - r, 10);
+  ctx.quadraticCurveTo(430, 10, 430, 10 + r);
+  ctx.lineTo(430, 126 - r);
+  ctx.quadraticCurveTo(430, 126, 430 - r, 126);
+  ctx.lineTo(r, 126);
+  ctx.quadraticCurveTo(10, 126, 10, 126 - r);
+  ctx.lineTo(10, 10 + r);
+  ctx.quadraticCurveTo(10, 10, r, 10);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = accentColor;
+  ctx.stroke();
+
+  // Status dot
+  const statusColor =
+    status === 'in_game' ? '#68D33B' : status === 'connecting' ? '#FFB83D' : '#94A3B8';
+  ctx.fillStyle = statusColor;
+  ctx.beginPath();
+  ctx.arc(38, 48, 10, 0, Math.PI * 2);
+  ctx.fill();
+
+  const roleTag = role === 'captain' ? '★ ' : role === 'helper' ? '◆ ' : '';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.font = 'bold 30px sans-serif';
+  ctx.textBaseline = 'middle';
+  const title = `${roleTag}${displayName}`;
+  ctx.fillText(title.length > 18 ? `${title.slice(0, 17)}…` : title, 58, 48);
+
+  const statusText =
+    status === 'in_game'
+      ? lastAction || 'В игре'
+      : status === 'connecting'
+        ? 'Подключается...'
+        : 'Не в сети';
+  ctx.fillStyle = status === 'in_game' ? '#B7F542' : status === 'connecting' ? '#FCD34D' : '#CBD5E1';
+  ctx.font = 'bold 22px sans-serif';
+  ctx.fillText(statusText.length > 26 ? `${statusText.slice(0, 25)}…` : statusText, 28, 96);
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.needsUpdate = true;
+  const material = new THREE.SpriteMaterial({ map: texture, transparent: true, depthWrite: false });
+  const sprite = new THREE.Sprite(material);
+  sprite.scale.set(2.3, 0.72, 1);
+  return { sprite, texture, material };
+}
+
+function buildAvatarCharacter3D(avatarId: string, color: string): THREE.Group {
+  const root = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color, roughness: 0.45 });
+  const skinMat = new THREE.MeshStandardMaterial({ color: '#FAD4B8', roughness: 0.6 });
+  const darkMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.55 });
+  const whiteMat = new THREE.MeshStandardMaterial({ color: '#F8FAFC', roughness: 0.4 });
+  const goldMat = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.3, metalness: 0.25 });
+
+  // Ground status halo
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: '#68D33B',
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.75,
+  });
+  const ring = new THREE.Mesh(new THREE.RingGeometry(0.32, 0.42, 24), ringMat);
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.y = 0.03;
+  ring.userData.isStatusRing = true;
+  root.add(ring);
+
+  // Legs
+  const legGeo = new THREE.CylinderGeometry(0.08, 0.08, 0.48, 10);
+  const legL = new THREE.Mesh(legGeo, darkMat);
+  legL.position.set(-0.11, 0.24, 0);
+  legL.castShadow = true;
+  const legR = new THREE.Mesh(legGeo, darkMat);
+  legR.position.set(0.11, 0.24, 0);
+  legR.castShadow = true;
+
+  // Torso
+  const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.23, 0.56, 12), bodyMat);
+  torso.position.set(0, 0.75, 0);
+  torso.castShadow = true;
+
+  const belt = new THREE.Mesh(new THREE.CylinderGeometry(0.235, 0.235, 0.08, 12), darkMat);
+  belt.position.set(0, 0.54, 0);
+
+  // Arms (pivot near shoulders so they animate aiming)
+  const armGeo = new THREE.CylinderGeometry(0.065, 0.06, 0.44, 10);
+  const armL = new THREE.Mesh(armGeo, bodyMat);
+  armL.position.set(-0.26, 0.76, -0.06);
+  armL.rotation.x = -0.35;
+  armL.userData.isLeftArm = true;
+
+  const armR = new THREE.Mesh(armGeo, bodyMat);
+  armR.position.set(0.26, 0.76, -0.06);
+  armR.rotation.x = -0.35;
+  armR.userData.isRightArm = true;
+
+  // Head
+  const head = new THREE.Mesh(new THREE.SphereGeometry(0.21, 14, 12), skinMat);
+  head.position.set(0, 1.24, 0);
+  head.castShadow = true;
+
+  const eyeGeo = new THREE.SphereGeometry(0.028, 8, 8);
+  const eyeL = new THREE.Mesh(eyeGeo, darkMat);
+  eyeL.position.set(-0.075, 1.26, -0.185);
+  const eyeR = new THREE.Mesh(eyeGeo, darkMat);
+  eyeR.position.set(0.075, 1.26, -0.185);
+
+  root.add(legL, legR, torso, belt, armL, armR, head, eyeL, eyeR);
+
+  // Distinct helmet / crown by avatarId
+  if (avatarId === 'captain') {
+    const crown = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.16, 0.12, 6), goldMat);
+    crown.position.set(0, 1.44, 0);
+    root.add(crown);
+  } else if (avatarId === 'artist') {
+    const beret = new THREE.Mesh(new THREE.SphereGeometry(0.22, 12, 8), new THREE.MeshStandardMaterial({ color: '#D95B4D' }));
+    beret.scale.set(1.1, 0.42, 1.1);
+    beret.position.set(0.03, 1.43, 0.02);
+    root.add(beret);
+  } else {
+    const hatColor =
+      avatarId === 'engineer'
+        ? '#FFB83D'
+        : avatarId === 'mason'
+          ? '#D95B4D'
+          : avatarId === 'pilot'
+            ? '#48C9D8'
+            : '#F8FAFC';
+    const hatMat = new THREE.MeshStandardMaterial({ color: hatColor, roughness: 0.35 });
+    const dome = new THREE.Mesh(new THREE.SphereGeometry(0.225, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55), hatMat);
+    dome.position.set(0, 1.28, 0);
+    const brim = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.26, 0.03, 14), whiteMat);
+    brim.position.set(0, 1.32, -0.04);
+    root.add(dome, brim);
+  }
+
+  return root;
+}
+
 export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   team,
   player,
   isSpectating,
+  connectionState = 'connected',
   teamChat,
   cityChat,
   onLaunchBlock,
   onSyncBlocks,
   onReclaimFallen,
+  onPublishPresence,
   onAcquireDynamiteLock,
   onClearDynamiteLock,
   onDetonateDynamiteArea,
@@ -440,8 +622,34 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const bankRef = useRef<MaterialBank | null>(null);
   const blueprintGroupRef = useRef<THREE.Group | null>(null);
   const slingshotVisualsGroupRef = useRef<THREE.Group | null>(null);
+  const remoteAvatarsGroupRef = useRef<THREE.Group | null>(null);
   const cannonMatMapRef = useRef<Record<MaterialId, CANNON.Material> | null>(null);
   const highlightTargetIdRef = useRef<string | null>(null);
+
+  const remoteAvatarsRef = useRef<
+    Map<
+      string,
+      {
+        group: THREE.Group;
+        sprite: THREE.Sprite;
+        spriteTex: THREE.CanvasTexture;
+        spriteMat: THREE.SpriteMaterial;
+        bandL: THREE.Mesh;
+        bandR: THREE.Mesh;
+        heldMesh: THREE.Group | null;
+        heldKey: string;
+        badgeKey: string;
+        slotId: string;
+        targetPos: THREE.Vector3;
+        targetYaw: number;
+        aiming: boolean;
+        pullRatio: number;
+        aimYawDeg: number;
+        aimPitchDeg: number;
+        status: PresenceStatus;
+      }
+    >
+  >(new Map());
 
   const blockEntitiesRef = useRef<
     Map<
@@ -464,6 +672,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const lockConstraintsRef = useRef<{ idA: string; idB: string; constraint: CANNON.LockConstraint }[]>([]);
   const foundationConstraintsRef = useRef<Map<string, CANNON.LockConstraint>>(new Map());
   const dirtySyncIdsRef = useRef<Set<string>>(new Set());
+  const localModifiedIdsRef = useRef<Set<string>>(new Set());
+  const syncInFlightRef = useRef<boolean>(false);
+  const launchSeqCounterRef = useRef<number>(0);
+  const keysPressedRef = useRef<Set<string>>(new Set());
+  const localMoveOffsetRef = useRef<{ right: number; fwd: number }>({ right: 0, fwd: 0 });
   const lastAnnouncedStageRef = useRef<{ bpId: string; stage: number }>({
     bpId: team.blueprintId,
     stage: 1,
@@ -527,10 +740,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     isSpectating,
     isMyTurn,
     isDynamiteLocked,
+    connectionState,
     team,
     player,
     myBasis,
+    mySlingshotSlot,
     blueprintVisible,
+    onPublishPresence,
+    onSyncBlocks,
   });
   liveConfigRef.current = {
     selectedTool,
@@ -548,10 +765,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     isSpectating,
     isMyTurn,
     isDynamiteLocked,
+    connectionState,
     team,
     player,
     myBasis,
+    mySlingshotSlot,
     blueprintVisible,
+    onPublishPresence,
+    onSyncBlocks,
   };
 
   const aimStateRef = useRef({
@@ -663,7 +884,111 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
   }, [team.blueprintId, blueprintProgress.activeStage, blueprintProgress.total]);
 
-  // Play remote teammate dynamite animation when team.dynamiteLock triggers from another user
+  // Reset local movement offset if player's assigned slingshot changes
+  useEffect(() => {
+    localMoveOffsetRef.current = { right: 0, fwd: 0 };
+  }, [mySlingshotSlot.id]);
+
+  // Helper to emit real player presence snapshot to Firestore
+  const emitPresenceSnapshot = (lastAction?: string | null, immediate = false, statusOverride?: PresenceStatus) => {
+    const cfg = liveConfigRef.current;
+    if (!cfg.onPublishPresence || cfg.isSpectating) return;
+    const isMember = cfg.team.members.some((m) => m.id === cfg.player.id);
+    if (!isMember) return;
+
+    const basis = cfg.myBasis;
+    const off = localMoveOffsetRef.current;
+    const worldX = basis.base.x + basis.right.x * off.right + basis.fwd.x * off.fwd;
+    const worldZ = basis.base.z + basis.right.z * off.right + basis.fwd.z * off.fwd;
+    const aim = aimStateRef.current;
+    const steerDeg = aim.active
+      ? Math.round((Math.atan2(aim.launchVel.x, aim.launchVel.z) - Math.atan2(basis.fwd.x, basis.fwd.z)) * (180 / Math.PI))
+      : cfg.manualSteerDeg;
+    const activeVel = aim.active
+      ? aim.launchVel
+      : computeLaunchVelocity(cfg.manualPower / 100, cfg.manualSteerDeg, cfg.manualPitchOffset, cfg.throwArc);
+    const pitchDeg = Math.round((Math.atan2(activeVel.y, Math.hypot(activeVel.x, activeVel.z)) * 180) / Math.PI);
+    const clampedYaw = Math.max(-180, Math.min(180, Number.isFinite(steerDeg) ? steerDeg : 0));
+
+    cfg.onPublishPresence(cfg.team.id, {
+      slingshotSlotId: cfg.mySlingshotSlot.id,
+      status: statusOverride ?? (cfg.connectionState === 'connected' ? 'in_game' : cfg.connectionState),
+      position: [worldX, 0, worldZ],
+      lookYaw: basis.yaw + (clampedYaw * Math.PI) / 180,
+      aiming: aim.active,
+      pullRatio: aim.active ? Math.max(0.1, Math.min(1, aim.powerPct / 100)) : cfg.manualPower / 100,
+      aimYawDeg: clampedYaw,
+      aimPitchDeg: Math.max(-85, Math.min(85, pitchDeg)),
+      heldShapeId: cfg.selectedTool,
+      heldMaterialId: cfg.selectedMaterial,
+      ...(lastAction !== undefined ? { lastAction } : {}),
+      immediate,
+    });
+  };
+
+  // Presence lifecycle + periodic 4s heartbeat + WASD keyboard movement listeners + flush-on-leave
+  useEffect(() => {
+    if (isSpectating) return;
+    emitPresenceSnapshot('Вошёл на площадку', true);
+
+    const heartbeat = window.setInterval(() => {
+      emitPresenceSnapshot(undefined, true);
+    }, 4000);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (document.activeElement?.tagName ?? '').toUpperCase();
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      keysPressedRef.current.add(e.code);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      keysPressedRef.current.delete(e.code);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+
+    const flushPendingBlocks = () => {
+      const cfg = liveConfigRef.current;
+      if (cfg.isSpectating || !cfg.onSyncBlocks) return;
+      const toSync: PlacedBlock3D[] = [];
+      for (const id of dirtySyncIdsRef.current) {
+        const ent = blockEntitiesRef.current.get(id);
+        if (ent) toSync.push({ ...ent.meta });
+      }
+      if (toSync.length > 0) {
+        void cfg.onSyncBlocks(cfg.team.id, toSync);
+      }
+    };
+
+    const onBeforeUnload = () => {
+      flushPendingBlocks();
+      emitPresenceSnapshot('Вышел с площадки', true, 'offline');
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    window.addEventListener('pagehide', onBeforeUnload);
+
+    return () => {
+      window.clearInterval(heartbeat);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+      window.removeEventListener('pagehide', onBeforeUnload);
+      flushPendingBlocks();
+      emitPresenceSnapshot('Покинул площадку', true, 'offline');
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [team.id, player.id, isSpectating]);
+
+  // Publish presence when player switches tool/material
+  useEffect(() => {
+    if (isSpectating) return;
+    const label = isDynamiteSelected
+      ? 'Держит динамит'
+      : `Зарядил: ${ELEMENT_MAP[activeShape]?.name ?? 'блок'}`;
+    emitPresenceSnapshot(label, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTool, selectedMaterial, isSpectating]);
+
+  // Play remote teammate dynamite animation from the ACTING teammate's slingshot origin
   useEffect(() => {
     const lk = team.dynamiteLock;
     if (!lk || !lk.active || lk.actorId === player.id) return;
@@ -681,7 +1006,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         exploded: false,
       };
     } else {
-      const origin = new THREE.Vector3(myBasis.launchOrigin.x, myBasis.launchOrigin.y, myBasis.launchOrigin.z);
+      const actorSlot =
+        team.slingshotSlots.find((s) => s.playerId === lk.actorId) ?? mySlingshotSlot;
+      const actorBasis = computeSlotBasis(actorSlot);
+      const origin = new THREE.Vector3(
+        actorBasis.launchOrigin.x,
+        actorBasis.launchOrigin.y,
+        actorBasis.launchOrigin.z,
+      );
       const flightSec = 0.65;
       const vx = (targetVec.x - origin.x) / flightSec;
       const vz = (targetVec.z - origin.z) / flightSec;
@@ -697,7 +1029,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         exploded: false,
       };
     }
-  }, [team.dynamiteLock, player.id, myBasis.launchOrigin]);
+  }, [team.dynamiteLock, team.slingshotSlots, player.id, mySlingshotSlot]);
 
   const areBlocksConnected = (idA: string, idB: string): boolean => {
     if (idA === idB) return true;
@@ -816,6 +1148,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     });
 
     world.addBody(body);
+
+    const isRecentRemoteFlight =
+      !isFreshLaunch &&
+      !block.settled &&
+      Array.isArray(block.velocity) &&
+      block.velocity.length === 3 &&
+      Date.now() - block.createdAt < 4500;
+
+    if (isRecentRemoteFlight && block.velocity) {
+      body.velocity.set(block.velocity[0], block.velocity[1], block.velocity[2]);
+      body.wakeUp();
+    } else if (block.settled) {
+      body.velocity.set(0, 0, 0);
+      body.angularVelocity.set(0, 0, 0);
+    }
+
     blockEntitiesRef.current.set(block.id, {
       mesh,
       body,
@@ -993,6 +1341,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           }
         }
         dirtySyncIdsRef.current.add(id);
+        localModifiedIdsRef.current.add(id);
       } else if (epicenter) {
         const dist = Math.hypot(
           ent.body.position.x - epicenter.x,
@@ -1001,6 +1350,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         );
         if (dist < blastRadius * 1.8) {
           dirtySyncIdsRef.current.add(id);
+          localModifiedIdsRef.current.add(id);
         }
       }
     }
@@ -1015,11 +1365,15 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       },
       onRemoteSync: (tId, blocks) => {
         if (tId !== liveConfigRef.current.team.id) return;
+        const myId = liveConfigRef.current.player.id;
+        const nowMs = performance.now();
         const incomingIds = new Set(blocks.map((b) => b.id));
         let removedAny = false;
         for (const existingId of Array.from(blockEntitiesRef.current.keys())) {
           if (!incomingIds.has(existingId)) {
             removeEntity(existingId);
+            dirtySyncIdsRef.current.delete(existingId);
+            localModifiedIdsRef.current.delete(existingId);
             removedAny = true;
           }
         }
@@ -1030,22 +1384,52 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           const ent = blockEntitiesRef.current.get(b.id);
           if (!ent) {
             spawnEntity(b, false);
-          } else if (b.settled || b.ownerId !== liveConfigRef.current.player.id) {
-            ent.body.position.set(...b.position);
-            ent.body.quaternion.set(...b.quaternion);
-            ent.meta.settled = b.settled;
-            ent.meta.onPlot = b.onPlot;
-            ent.meta.blueprintSlotId = b.blueprintSlotId ?? null;
-            if (b.isFoundation && b.onPlot && !ent.lockedToFoundation) {
-              const elH = (ELEMENT_MAP[b.shapeId]?.size[1] ?? 0.5) * (b.scale?.[1] ?? 1);
-              if (b.position[1] - elH / 2 <= 0.48) {
-                lockToFoundation(b.id);
+          } else {
+            // Never snap-override an actively flying fresh local launch unless server already settled it
+            const isFreshLocalFlying =
+              ent.isFreshLocalLaunch &&
+              b.ownerId === myId &&
+              !b.settled &&
+              nowMs - ent.spawnedAtMs < 3500;
+            if (isFreshLocalFlying) continue;
+
+            if (b.settled || b.ownerId !== myId) {
+              const dist = Math.hypot(
+                ent.body.position.x - b.position[0],
+                ent.body.position.y - b.position[1],
+                ent.body.position.z - b.position[2],
+              );
+              // Smoothly reconcile flying remote blocks; snap cleanly once settled or diverged
+              if (b.settled || dist > 1.1 || nowMs - ent.spawnedAtMs > 2200) {
+                ent.body.position.set(...b.position);
+                ent.body.quaternion.set(...b.quaternion);
+              } else {
+                ent.body.position.x += (b.position[0] - ent.body.position.x) * 0.4;
+                ent.body.position.y += (b.position[1] - ent.body.position.y) * 0.4;
+                ent.body.position.z += (b.position[2] - ent.body.position.z) * 0.4;
+                ent.body.quaternion.set(...b.quaternion);
               }
-            }
-            if (Array.isArray(b.magnetLinks)) {
-              for (const partnerId of b.magnetLinks) {
-                if (blockEntitiesRef.current.has(partnerId)) {
-                  linkTwoBlocks(b.id, partnerId, false);
+              if (b.settled) {
+                ent.body.velocity.set(0, 0, 0);
+                ent.body.angularVelocity.set(0, 0, 0);
+              } else if (Array.isArray(b.velocity)) {
+                ent.body.velocity.set(b.velocity[0], b.velocity[1], b.velocity[2]);
+              }
+              ent.meta.settled = b.settled;
+              ent.meta.onPlot = b.onPlot;
+              ent.meta.blueprintSlotId = b.blueprintSlotId ?? null;
+              ent.meta.accuracyBonus = b.accuracyBonus ?? ent.meta.accuracyBonus ?? 0;
+              if (b.isFoundation && b.onPlot && !ent.lockedToFoundation) {
+                const elH = (ELEMENT_MAP[b.shapeId]?.size[1] ?? 0.5) * (b.scale?.[1] ?? 1);
+                if (b.position[1] - elH / 2 <= 0.48) {
+                  lockToFoundation(b.id);
+                }
+              }
+              if (Array.isArray(b.magnetLinks)) {
+                for (const partnerId of b.magnetLinks) {
+                  if (blockEntitiesRef.current.has(partnerId)) {
+                    linkTwoBlocks(b.id, partnerId, false);
+                  }
                 }
               }
             }
@@ -1055,6 +1439,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       onRemoteReclaim: (tId, blockId) => {
         if (tId !== liveConfigRef.current.team.id) return;
         removeEntity(blockId);
+        dirtySyncIdsRef.current.delete(blockId);
+        localModifiedIdsRef.current.delete(blockId);
         recalculatePostExplosionPhysics();
       },
     });
@@ -1189,7 +1575,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
       station.add(pedestal, stem, collar, leftArm, rightArm, leftCap, rightCap);
 
-      if (!isMine) {
+      // Unoccupied stations keep static idle bands; occupied teammate stations get live stretching bands
+      if (!isMine && !occupant) {
         const bL = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.28, 6), bandMat);
         bL.position.set(-0.14, 1.18, 0);
         bL.rotation.z = 1.15;
@@ -1202,6 +1589,139 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       group.add(station);
     }
   }, [team.slingshotSlots, team.members, mySlingshotSlot.id, player.color]);
+
+  // Reconcile 3D Live Teammate Avatars + Slingshot Bands + Held Elements from server presence
+  useEffect(() => {
+    const avatarRoot = remoteAvatarsGroupRef.current;
+    const bank = bankRef.current;
+    if (!avatarRoot || !bank) return;
+
+    const remoteMembers = team.members.filter((m) => m.id !== player.id);
+    const activeIds = new Set(remoteMembers.map((m) => m.id));
+
+    // Remove departed teammates
+    for (const [uid, entry] of Array.from(remoteAvatarsRef.current.entries())) {
+      if (!activeIds.has(uid)) {
+        avatarRoot.remove(entry.group);
+        avatarRoot.remove(entry.bandL);
+        avatarRoot.remove(entry.bandR);
+        if (entry.heldMesh) avatarRoot.remove(entry.heldMesh);
+        entry.spriteTex.dispose();
+        entry.spriteMat.dispose();
+        remoteAvatarsRef.current.delete(uid);
+      }
+    }
+
+    const presenceMap = new Map((team.presence ?? []).map((pr) => [pr.uid, pr]));
+    const bandMat = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.35 });
+
+    for (const m of remoteMembers) {
+      const pr = presenceMap.get(m.id);
+      const slot =
+        team.slingshotSlots.find((s) => s.id === (pr?.slingshotSlotId || m.slingshotSlotId)) ??
+        team.slingshotSlots[0] ??
+        createDefaultSlingshotSlots()[0];
+      const slotBasis = computeSlotBasis(slot);
+      const defaultPos = slotBasis.base.clone().addScaledVector(slotBasis.fwd, -1.05);
+      const targetPos = pr
+        ? new THREE.Vector3(pr.position[0], pr.position[1], pr.position[2])
+        : defaultPos;
+      const targetYaw = pr ? pr.lookYaw : slot.yaw;
+      const status: PresenceStatus = pr?.status ?? (m.online ? 'in_game' : 'offline');
+      const heldShape = pr?.heldShapeId ?? 'brick_block';
+      const heldMat = (pr?.heldMaterialId ?? 'brick') as MaterialId;
+      const heldKey = `${heldShape}:${heldMat}:${m.color}`;
+      const badgeKey = `${m.name}:${m.role}:${status}:${m.color}:${pr?.lastAction ?? ''}`;
+
+      let entry = remoteAvatarsRef.current.get(m.id);
+      if (!entry) {
+        const group = buildAvatarCharacter3D(m.avatarId, m.color);
+        group.position.copy(targetPos);
+        group.rotation.y = targetYaw;
+        const ov = createAvatarOverheadSprite(m.name, m.role, status, m.color, pr?.lastAction ?? undefined);
+        ov.sprite.position.set(0, 1.92, 0);
+        group.add(ov.sprite);
+
+        const bandL = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1, 8), bandMat);
+        const bandR = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1, 8), bandMat);
+
+        avatarRoot.add(group, bandL, bandR);
+
+        entry = {
+          group,
+          sprite: ov.sprite,
+          spriteTex: ov.texture,
+          spriteMat: ov.material,
+          bandL,
+          bandR,
+          heldMesh: null,
+          heldKey: '',
+          badgeKey,
+          slotId: slot.id,
+          targetPos,
+          targetYaw,
+          aiming: Boolean(pr?.aiming),
+          pullRatio: pr?.pullRatio ?? 0,
+          aimYawDeg: pr?.aimYawDeg ?? 0,
+          aimPitchDeg: pr?.aimPitchDeg ?? 0,
+          status,
+        };
+        remoteAvatarsRef.current.set(m.id, entry);
+      } else {
+        entry.slotId = slot.id;
+        entry.targetPos.copy(targetPos);
+        entry.targetYaw = targetYaw;
+        entry.aiming = Boolean(pr?.aiming);
+        entry.pullRatio = pr?.pullRatio ?? 0;
+        entry.aimYawDeg = pr?.aimYawDeg ?? 0;
+        entry.aimPitchDeg = pr?.aimPitchDeg ?? 0;
+        entry.status = status;
+
+        if (entry.badgeKey !== badgeKey) {
+          entry.badgeKey = badgeKey;
+          entry.group.remove(entry.sprite);
+          entry.spriteTex.dispose();
+          entry.spriteMat.dispose();
+          const ov = createAvatarOverheadSprite(m.name, m.role, status, m.color, pr?.lastAction ?? undefined);
+          ov.sprite.position.set(0, 1.92, 0);
+          entry.group.add(ov.sprite);
+          entry.sprite = ov.sprite;
+          entry.spriteTex = ov.texture;
+          entry.spriteMat = ov.material;
+        }
+      }
+
+      // Update status halo color
+      const ringColor =
+        status === 'in_game' ? '#68D33B' : status === 'connecting' ? '#FFB83D' : '#94A3B8';
+      entry.group.traverse((child) => {
+        if (child.userData.isStatusRing) {
+          const mat = (child as THREE.Mesh).material as THREE.MeshBasicMaterial;
+          mat.color.set(ringColor);
+        }
+      });
+
+      // Build or update teammate's held block/dynamite mesh in their slingshot
+      if (entry.heldKey !== heldKey) {
+        if (entry.heldMesh) avatarRoot.remove(entry.heldMesh);
+        if (heldShape === 'dynamite') {
+          entry.heldMesh = buildDynamiteBundleMesh(0.85);
+        } else {
+          const shape = (ELEMENT_MAP[heldShape as ShapeId] ? heldShape : 'brick_block') as ShapeId;
+          const built = createElementMesh3D(shape, heldMat, bank, m.color);
+          built.scale.setScalar(0.58);
+          entry.heldMesh = built;
+        }
+        entry.heldKey = heldKey;
+        avatarRoot.add(entry.heldMesh);
+      }
+      if (entry.heldMesh) {
+        entry.heldMesh.visible = status !== 'offline';
+      }
+      entry.bandL.visible = status !== 'offline';
+      entry.bandR.visible = status !== 'offline';
+    }
+  }, [team.members, team.presence, team.slingshotSlots, player.id]);
 
   // Main Three.js + Cannon-es Initialization
   useEffect(() => {
@@ -1392,6 +1912,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const slingshotStationsGroup = new THREE.Group();
     scene.add(slingshotStationsGroup);
     slingshotVisualsGroupRef.current = slingshotStationsGroup;
+
+    const remoteAvatarsGroup = new THREE.Group();
+    scene.add(remoteAvatarsGroup);
+    remoteAvatarsGroupRef.current = remoteAvatarsGroup;
 
     const activeBandMat = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.35 });
     const bandLeft = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 1, 8), activeBandMat);
@@ -1684,6 +2208,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       band.quaternion.setFromUnitVectors(_upVec, _dirL.normalize());
     };
 
+    const _remotePullPos = new THREE.Vector3();
     const tick = () => {
       if (disposed) return;
       const dt = Math.min(0.04, clock.getDelta());
@@ -1691,6 +2216,66 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       const nowMs = performance.now();
       const cfg = liveConfigRef.current;
       const basis = cfg.myBasis;
+
+      // Local subtle WASD/Arrow movement around own slingshot station
+      if (!cfg.isSpectating) {
+        const keys = keysPressedRef.current;
+        let moveR = 0;
+        let moveF = 0;
+        if (keys.has('KeyA') || keys.has('ArrowLeft')) moveR -= 1;
+        if (keys.has('KeyD') || keys.has('ArrowRight')) moveR += 1;
+        if (keys.has('KeyW') || keys.has('ArrowUp')) moveF += 1;
+        if (keys.has('KeyS') || keys.has('ArrowDown')) moveF -= 1;
+        if (moveR !== 0 || moveF !== 0) {
+          const speed = 2.4;
+          localMoveOffsetRef.current.right = THREE.MathUtils.clamp(
+            localMoveOffsetRef.current.right + moveR * speed * dt,
+            -1.7,
+            1.7,
+          );
+          localMoveOffsetRef.current.fwd = THREE.MathUtils.clamp(
+            localMoveOffsetRef.current.fwd + moveF * speed * dt,
+            -1.6,
+            0.85,
+          );
+          emitPresenceSnapshot('Перемещается по позиции', false);
+        }
+      }
+
+      // Smoothly animate remote teammate 3D avatars, aiming arms, rubber bands & held blocks
+      for (const entry of remoteAvatarsRef.current.values()) {
+        entry.group.position.lerp(entry.targetPos, Math.min(1, dt * 8));
+        // Smooth yaw angle wrap
+        let diffYaw = entry.targetYaw - entry.group.rotation.y;
+        while (diffYaw > Math.PI) diffYaw -= Math.PI * 2;
+        while (diffYaw < -Math.PI) diffYaw += Math.PI * 2;
+        entry.group.rotation.y += diffYaw * Math.min(1, dt * 8);
+
+        const rSlot =
+          cfg.team.slingshotSlots.find((s) => s.id === entry.slotId) ?? cfg.mySlingshotSlot;
+        const rBasis = computeSlotBasis(rSlot);
+        const pullScale = entry.aiming ? Math.max(0.15, entry.pullRatio) : 0.04;
+        const steerRad = THREE.MathUtils.degToRad(-entry.aimYawDeg);
+        _remotePullPos
+          .copy(rBasis.anchor)
+          .addScaledVector(rBasis.right, Math.sin(steerRad) * pullScale * 0.34)
+          .addScaledVector(rBasis.fwd, -pullScale * 0.45)
+          .add(new THREE.Vector3(0, -pullScale * 0.22 + (entry.aiming ? 0 : Math.sin(elapsed * 2.4) * 0.03), 0));
+
+        if (entry.bandL.visible) {
+          updateBand(entry.bandL, rBasis.leftFork, _remotePullPos);
+          updateBand(entry.bandR, rBasis.rightFork, _remotePullPos);
+        }
+        if (entry.heldMesh && entry.heldMesh.visible) {
+          entry.heldMesh.position.copy(_remotePullPos);
+          entry.heldMesh.rotation.set(0, rBasis.yaw + steerRad, 0);
+        }
+        entry.group.traverse((child) => {
+          if (child.userData.isLeftArm || child.userData.isRightArm) {
+            child.rotation.x = entry.aiming ? -1.15 - pullScale * 0.35 : -0.35;
+          }
+        });
+      }
 
       if (blueprintGroupRef.current) {
         blueprintGroupRef.current.traverse((obj) => {
@@ -2009,29 +2594,78 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
 
       syncCounter += 1;
+      // Periodic 5-second checkpoint ensures all on-plot/settled blocks stay flushed even after collisions
+      if (syncCounter % 300 === 0 && !cfg.isSpectating) {
+        for (const [id, ent] of blockEntitiesRef.current.entries()) {
+          if (
+            ent.meta.ownerId === cfg.player.id ||
+            localModifiedIdsRef.current.has(id)
+          ) {
+            dirtySyncIdsRef.current.add(id);
+          }
+        }
+      }
+
       if (syncCounter % 18 === 0) {
         setFallenBlockIds((prev) =>
           prev.length === fallen.length && prev.every((v, i) => v === fallen[i]) ? prev : fallen,
         );
-        const toSync: PlacedBlock3D[] = [];
-        for (const id of dirtySyncIdsRef.current) {
-          const ent = blockEntitiesRef.current.get(id);
-          if (ent) toSync.push({ ...ent.meta });
-        }
-        dirtySyncIdsRef.current.clear();
-        if (toSync.length > 0 && !cfg.isSpectating) {
-          onSyncBlocks(cfg.team.id, toSync);
+        if (!cfg.isSpectating && !syncInFlightRef.current && dirtySyncIdsRef.current.size > 0) {
+          const toSync: PlacedBlock3D[] = [];
+          for (const id of dirtySyncIdsRef.current) {
+            const ent = blockEntitiesRef.current.get(id);
+            if (!ent) {
+              dirtySyncIdsRef.current.delete(id);
+              continue;
+            }
+            const isAuthoritative =
+              ent.meta.ownerId === cfg.player.id ||
+              localModifiedIdsRef.current.has(id) ||
+              (!ent.meta.settled && nowMs - ent.spawnedAtMs > 3000);
+            if (isAuthoritative) {
+              toSync.push({
+                ...ent.meta,
+                velocity: ent.meta.settled
+                  ? undefined
+                  : [ent.body.velocity.x, ent.body.velocity.y, ent.body.velocity.z],
+              });
+            }
+          }
+          if (toSync.length > 0 && cfg.onSyncBlocks) {
+            syncInFlightRef.current = true;
+            Promise.resolve(cfg.onSyncBlocks(cfg.team.id, toSync))
+              .then((confirmed) => {
+                if (Array.isArray(confirmed)) {
+                  for (const cid of confirmed) {
+                    dirtySyncIdsRef.current.delete(cid);
+                    localModifiedIdsRef.current.delete(cid);
+                  }
+                } else {
+                  for (const b of toSync) {
+                    dirtySyncIdsRef.current.delete(b.id);
+                    localModifiedIdsRef.current.delete(b.id);
+                  }
+                }
+              })
+              .catch(() => {
+                // Keep dirty IDs queued for next retry
+              })
+              .finally(() => {
+                syncInFlightRef.current = false;
+              });
+          }
         }
       }
 
-      // 4. Camera Positioning + Touch/Mouse Orbit & Pinch Zoom + Explosion Kick
+      // 4. Camera Positioning + Subtle Station Offset + Orbit/Zoom + Explosion Kick
       const camOff = cameraOffsetRef.current;
+      const moveOff = localMoveOffsetRef.current;
       const preset = cfg.cameraPreset;
       if (preset === 'first_person') {
         _camTarget
           .copy(basis.base)
-          .addScaledVector(basis.fwd, -6.0)
-          .addScaledVector(basis.right, 2.0)
+          .addScaledVector(basis.fwd, -6.0 + moveOff.fwd * 0.65)
+          .addScaledVector(basis.right, 2.0 + moveOff.right * 0.65)
           .add(new THREE.Vector3(0, 2.3, 0));
         _camLook.set(basis.right.x * 0.3, 0.7, basis.right.z * 0.3);
       } else if (preset === 'side') {
@@ -2471,6 +3105,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       lockLinksRef.current.clear();
       lockConstraintsRef.current = [];
       foundationConstraintsRef.current.clear();
+      for (const entry of remoteAvatarsRef.current.values()) {
+        entry.spriteTex.dispose();
+        entry.spriteMat.dispose();
+      }
+      remoteAvatarsRef.current.clear();
     };
   }, [team.id]);
 
@@ -2644,12 +3283,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
 
     const id = `blk3d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    launchSeqCounterRef.current += 1;
     const q = new THREE.Quaternion().setFromEuler(
       new THREE.Euler(0, cfg.myBasis.yaw + (cfg.yawSteps * Math.PI) / 4, 0),
     );
     const newBlock: PlacedBlock3D = {
       id,
       teamId: cfg.team.id,
+      projectId: cfg.team.projectId ?? null,
+      actionId: id,
+      launchSeq: launchSeqCounterRef.current,
       shapeId: cfg.activeShape,
       materialId: cfg.selectedMaterial,
       position: [
@@ -2658,6 +3301,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         cfg.myBasis.launchOrigin.z,
       ],
       quaternion: [q.x, q.y, q.z, q.w],
+      velocity: [launchVel.x, launchVel.y, launchVel.z],
       ownerId: cfg.player.id,
       ownerName: cfg.player.name,
       ownerColor: cfg.player.color,
@@ -2683,6 +3327,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     soundEngine.playLaunch(powerPct / 100);
     onLaunchBlock(newBlock);
+    emitPresenceSnapshot(`Запустил: ${ELEMENT_MAP[cfg.activeShape]?.name ?? 'блок'}`, true);
   };
 
   // Multi-touch + Desktop Pointer Gestures (Pinch Zoom + 2-Finger Orbit + Right-Drag Orbit + Aim Pull + Precision Dynamite Tap)
@@ -2876,6 +3521,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       yawDeg: Math.round(steerDeg),
       pitchDeg,
     });
+    emitPresenceSnapshot('Целится из рогатки', false);
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -2899,7 +3545,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       gestureModeRef.current = 'none';
       setAimHud((prev) => ({ ...prev, active: false }));
 
-      if (powerPct < 15) return;
+      if (powerPct < 15) {
+        emitPresenceSnapshot('В игре', true);
+        return;
+      }
       fireSlingshot(launchVel, powerPct);
     }
   };
@@ -3054,6 +3703,31 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             </span>
             <span className="font-mono text-[11px] font-black text-[#7548E8] tabular-nums">
               {myMember ? myMember.score : player.points} б.
+            </span>
+            <span
+              title="Статус онлайн-синхронизации"
+              className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold ${
+                connectionState === 'connected'
+                  ? 'bg-emerald-100 text-emerald-800'
+                  : connectionState === 'connecting'
+                    ? 'bg-amber-100 text-amber-800'
+                    : 'bg-rose-100 text-rose-800'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  connectionState === 'connected'
+                    ? 'bg-emerald-500'
+                    : connectionState === 'connecting'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-rose-500'
+                }`}
+              />
+              {connectionState === 'connected'
+                ? 'Онлайн'
+                : connectionState === 'connecting'
+                  ? 'Подключается'
+                  : 'Офлайн'}
             </span>
           </div>
 
@@ -4204,7 +4878,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                   Команда «{team.name}»
                 </h3>
                 <p className="text-[11px] text-white/85">
-                  Роли, личный вклад и позиции у рогаток ({team.members.length}/{team.slingshotSlots.length})
+                  Участники: {team.members.length}/{team.slingshotSlots.length} · ID: {team.id}
+                  {team.projectId ? ` · Проект: ${team.projectId}` : ''}
                 </p>
               </div>
               <button
@@ -4224,6 +4899,19 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                     : m.role === 'helper'
                       ? 'ПОМОЩНИК'
                       : 'УЧАСТНИК';
+                  const pr = (team.presence ?? []).find((item) => item.uid === m.id);
+                  const memberStatus: PresenceStatus =
+                    m.id === player.id
+                      ? connectionState === 'connected'
+                        ? 'in_game'
+                        : connectionState
+                      : (pr?.status ?? (m.online ? 'in_game' : 'offline'));
+                  const statusText =
+                    memberStatus === 'in_game'
+                      ? 'В игре'
+                      : memberStatus === 'connecting'
+                        ? 'Подключается'
+                        : 'Не в сети';
                   return (
                     <div
                       key={m.id}
@@ -4252,9 +4940,30 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                               {isCap && <Crown className="w-3 h-3" />}
                               {roleLabel}
                             </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded-lg text-[10px] font-extrabold inline-flex items-center gap-1 ${
+                                memberStatus === 'in_game'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : memberStatus === 'connecting'
+                                    ? 'bg-amber-100 text-amber-800'
+                                    : 'bg-slate-100 text-slate-500'
+                              }`}
+                            >
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  memberStatus === 'in_game'
+                                    ? 'bg-emerald-500'
+                                    : memberStatus === 'connecting'
+                                      ? 'bg-amber-500 animate-pulse'
+                                      : 'bg-slate-400'
+                                }`}
+                              />
+                              {statusText}
+                            </span>
                           </div>
                           <div className="text-[11px] text-slate-600">
                             Блоков на участке: {m.blocksOnPlot} · В цель: {m.accuracyHits}
+                            {pr?.lastAction && memberStatus === 'in_game' ? ` · ${pr.lastAction}` : ''}
                           </div>
                         </div>
                       </div>

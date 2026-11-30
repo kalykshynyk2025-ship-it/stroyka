@@ -187,14 +187,19 @@ export default function App() {
   let content: React.ReactNode;
 
   if (profile && screen === 'arena' && !arenaTeam) {
+    const stillHydrating = !citySync.teamsHydrated;
     content = (
       <div className="min-h-[100dvh] w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
         <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
           <h2 className="font-display text-xl font-black text-[#2E1065]">
-            Площадка не найдена или удалена
+            {stillHydrating
+              ? 'Подключение к стройплощадке...'
+              : 'Площадка не найдена или удалена'}
           </h2>
           <p className="text-sm text-slate-700">
-            Возможно, капитан распустил команду или участок ещё синхронизируется с сервером.
+            {stillHydrating
+              ? 'Синхронизируем команду, участников и сохранённые блоки с сервером.'
+              : 'Возможно, капитан распустил команду или участок ещё синхронизируется с сервером.'}
           </p>
           <div className="flex flex-wrap justify-center gap-2.5">
             <button
@@ -227,6 +232,8 @@ export default function App() {
         team={arenaTeam}
         player={profile}
         isSpectating={isSpectating}
+        connectionState={citySync.connectionState}
+        onPublishPresence={citySync.publishTeamPresence}
         teamChat={citySync.city.teamChats[arenaTeam.id] ?? []}
         cityChat={citySync.city.cityChat}
         onLaunchBlock={citySync.launchBlock}

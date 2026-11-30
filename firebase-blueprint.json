@@ -44,6 +44,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "minLength": 2, "maxLength": 32 },
         "emblem": { "type": "string", "minLength": 1, "maxLength": 24 },
         "color": { "type": "string", "minLength": 4, "maxLength": 16 },
@@ -130,6 +131,9 @@
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "teamId": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "projectId": { "type": "string", "maxLength": 64 },
+        "actionId": { "type": "string", "maxLength": 64 },
+        "launchSeq": { "type": "number" },
         "shapeId": { "type": "string", "minLength": 1, "maxLength": 32 },
         "materialId": { "type": "string", "minLength": 1, "maxLength": 24 },
         "position": { "type": "array" },
@@ -149,6 +153,34 @@
         "updatedAt": { "type": "object" }
       },
       "required": ["id", "teamId", "shapeId", "materialId", "position", "quaternion", "ownerId", "ownerName", "ownerColor", "settled", "onPlot", "createdAt", "updatedAt"]
+    },
+    "TeamPresence": {
+      "title": "TeamPresence",
+      "description": "Real-time player avatar position, slingshot aiming, held element, and status inside a team plot.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "teamId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "avatarId": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "color": { "type": "string", "minLength": 4, "maxLength": 16 },
+        "role": { "type": "string", "enum": ["captain", "helper", "member"] },
+        "slingshotSlotId": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "status": { "type": "string", "enum": ["in_game", "connecting", "offline"] },
+        "position": { "type": "array" },
+        "lookYaw": { "type": "number" },
+        "aiming": { "type": "boolean" },
+        "pullRatio": { "type": "number" },
+        "aimYawDeg": { "type": "number" },
+        "aimPitchDeg": { "type": "number" },
+        "heldShapeId": { "type": "string", "maxLength": 32 },
+        "heldMaterialId": { "type": "string", "maxLength": 24 },
+        "lastAction": { "type": "string", "maxLength": 64 },
+        "seq": { "type": "number" },
+        "lastSeenAt": { "type": "object" },
+        "updatedAt": { "type": "object" }
+      },
+      "required": ["uid", "teamId", "displayName", "avatarId", "color", "role", "slingshotSlotId", "status", "position", "lookYaw", "aiming", "pullRatio", "aimYawDeg", "aimPitchDeg", "seq", "lastSeenAt", "updatedAt"]
     },
     "CustomBlueprint": {
       "title": "CustomBlueprint",
@@ -244,6 +276,10 @@
     "/teams/{teamId}/blocks/{blockId}": {
       "schema": { "$ref": "#/entities/PlacedBlock" },
       "description": "3D physics blocks placed on the team construction plot."
+    },
+    "/teams/{teamId}/presence/{playerId}": {
+      "schema": { "$ref": "#/entities/TeamPresence" },
+      "description": "Real-time player avatar presence and aiming state on the team plot."
     },
     "/teams/{teamId}/customBlueprints/{blueprintId}": {
       "schema": { "$ref": "#/entities/CustomBlueprint" },

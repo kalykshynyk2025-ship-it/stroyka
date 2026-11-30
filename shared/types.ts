@@ -206,9 +206,38 @@ export interface CustomBlueprint extends BlueprintDef {
   updatedAt: number;
 }
 
+export type PresenceStatus = 'in_game' | 'connecting' | 'offline';
+
+export type ConnectionState = 'connected' | 'connecting' | 'offline';
+
+export interface TeamPlayerPresence {
+  uid: string;
+  teamId: string;
+  displayName: string;
+  avatarId: string;
+  color: string;
+  role: TeamRole;
+  slingshotSlotId: string;
+  status: PresenceStatus;
+  position: [number, number, number];
+  lookYaw: number;
+  aiming: boolean;
+  pullRatio: number;
+  aimYawDeg: number;
+  aimPitchDeg: number;
+  heldShapeId?: MaterialStockKey | null;
+  heldMaterialId?: MaterialId | null;
+  lastAction?: string | null;
+  seq: number;
+  lastSeenAt: number;
+}
+
 export interface PlacedBlock3D {
   id: string;
   teamId: string;
+  projectId?: string | null;
+  actionId?: string;
+  launchSeq?: number;
   shapeId: ShapeId;
   materialId: MaterialId;
   position: [number, number, number];
@@ -260,6 +289,7 @@ export interface HouseMilestone {
 
 export interface TeamData {
   id: string;
+  projectId?: string;
   name: string;
   emblem: string;
   color: string;
@@ -277,6 +307,7 @@ export interface TeamData {
   election: CaptainElection | null;
   dynamiteLock?: DynamiteLockState | null;
   members: TeamMember[];
+  presence?: TeamPlayerPresence[];
   joinRequests: JoinRequest[];
   blocks: PlacedBlock3D[];
   customBlueprints?: CustomBlueprint[];

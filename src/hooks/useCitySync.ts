@@ -29,6 +29,7 @@ import {
   onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   Timestamp,
@@ -50,19 +51,23 @@ import type {
   CaptainElection,
   ChatMessage,
   CityState,
+  ConnectionState,
   CustomBlueprint,
   DynamiteLockState,
   DynamiteMode,
   JoinRequest,
+  MaterialId,
   MaterialStockKey,
   PlacedBlock3D,
   PlayerProfile,
+  PresenceStatus,
   PublicPlayer,
   ScoreLogEntry,
   SlingshotSlot,
   TeamData,
   TeamInvite,
   TeamMember,
+  TeamPlayerPresence,
 } from '../../shared/types.ts';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase.ts';
 
@@ -78,6 +83,46 @@ function tsToMs(val: unknown): number {
     return (val as { toMillis: () => number }).toMillis();
   }
   return Date.now();
+}
+
+type RawTeamData = Omit<
+  TeamData,
+  'members' | 'joinRequests' | 'blocks' | 'scoreLogs' | 'customBlueprints' | 'presence'
+>;
+
+function parseTeamDoc(id: string, v: Record<string, unknown>): RawTeamData {
+  const rawMaterials = (v.materials ?? {}) as Record<string, number>;
+  const materials = {
+    ...createInitialTeamMaterials(),
+    ...rawMaterials,
+  } as Record<MaterialStockKey, number>;
+  const teamId = String(v.id || id);
+  return {
+    id: teamId,
+    projectId: v.projectId ? String(v.projectId) : `proj-${teamId}`,
+    name: String(v.name || 'Команда'),
+    emblem: String(v.emblem || 'home'),
+    color: String(v.color || '#7548E8'),
+    captainId: String(v.captainId || ''),
+    openJoin: Boolean(v.openJoin),
+    plotIndex: Number(v.plotIndex ?? 0),
+    score: Number(v.score ?? 0),
+    level: Number(v.level ?? 1),
+    completedHouse: Boolean(v.completedHouse),
+    buildMode: (v.buildMode === 'turn_based' ? 'turn_based' : 'free') as BuildMode,
+    currentTurnPlayerId: v.currentTurnPlayerId ? String(v.currentTurnPlayerId) : null,
+    blueprintId: String(v.blueprintId || 'cottage'),
+    materials,
+    slingshotSlots: Array.isArray(v.slingshotSlots)
+      ? (v.slingshotSlots as SlingshotSlot[])
+      : createDefaultSlingshotSlots(),
+    timer: (v.timer as BuildTimer | null) ?? null,
+    election: (v.election as CaptainElection | null) ?? null,
+    dynamiteLock: (v.dynamiteLock as DynamiteLockState | null) ?? null,
+    likes: Array.isArray(v.likes) ? v.likes.map(String) : [],
+    votes: Array.isArray(v.votes) ? v.votes.map(String) : [],
+    createdAt: v.createdAt ? tsToMs(v.createdAt) : 0,
+  };
 }
 
 export function mapAuthErrorMessage(err: unknown): string {
@@ -140,9 +185,14 @@ export function useCitySync({
   const [authError, setAuthError] = useState('');
 
   const [publicPlayers, setPublicPlayers] = useState<PublicPlayer[]>([]);
-  const [rawTeams, setRawTeams] = useState<Omit<TeamData, 'members' | 'joinRequests' | 'blocks' | 'scoreLogs' | 'customBlueprints'>[]>([]);
+  const [playerLastSeenMs, setPlayerLastSeenMs] = useState<Record<string, number>>({});
+  const [queryTeams, setQueryTeams] = useState<RawTeamData[]>([]);
+  const [captainTeamsById, setCaptainTeamsById] = useState<Record<string, RawTeamData>>({});
+  const [extraTeamsById, setExtraTeamsById] = useState<Record<string, RawTeamData>>({});
+  const [myMemberTeamIds, setMyMemberTeamIds] = useState<string[]>([]);
   const [rawTeamsLoaded, setRawTeamsLoaded] = useState(false);
   const [membersByTeam, setMembersByTeam] = useState<Record<string, TeamMember[]>>({});
+  const [presenceByTeam, setPresenceByTeam] = useState<Record<string, TeamPlayerPresence[]>>({});
   const [requestsByTeam, setRequestsByTeam] = useState<Record<string, JoinRequest[]>>({});
   const [blocksByTeam, setBlocksByTeam] = useState<Record<string, PlacedBlock3D[]>>({});
   const [customBlueprintsByTeam, setCustomBlueprintsByTeam] = useState<Record<string, CustomBlueprint[]>>({});
@@ -151,6 +201,11 @@ export function useCitySync({
   const [cityChat, setCityChat] = useState<ChatMessage[]>([]);
   const [targetHouses, setTargetHouses] = useState<number>(10);
   const [incomingInvites, setIncomingInvites] = useState<TeamInvite[]>([]);
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [firestoreFromCache, setFirestoreFromCache] = useState<boolean>(false);
+  const [presenceTickMs, setPresenceTickMs] = useState<number>(() => Date.now());
 
   const cbRef = useRef({ onBlockLaunched, onTeamBlocksSynced, onBlockReclaimed });
   cbRef.current = { onBlockLaunched, onTeamBlocksSynced, onBlockReclaimed };
@@ -158,8 +213,34 @@ export function useCitySync({
   const profileRef = useRef(profile);
   profileRef.current = profile;
 
+  const cityRef = useRef<CityState | null>(null);
   const creatingProfileUidRef = useRef<string | null>(null);
   const prevBlockIdsRef = useRef<Record<string, Set<string>>>({});
+  const localLaunchedBlocksRef = useRef<Record<string, PlacedBlock3D>>({});
+  const launchSeqRef = useRef<number>(0);
+  const presenceSeqRef = useRef<number>(0);
+  const lastPresenceSentAtRef = useRef<number>(0);
+
+  // Track browser network state + periodic freshness clock for online/connecting/offline checks
+  useEffect(() => {
+    const onOnline = () => setBrowserOnline(true);
+    const onOffline = () => setBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    const iv = window.setInterval(() => setPresenceTickMs(Date.now()), 5000);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+      window.clearInterval(iv);
+    };
+  }, []);
+
+  const connectionState: ConnectionState = useMemo(() => {
+    if (!browserOnline) return 'offline';
+    if (!authReady || !authUser || !profile) return 'connecting';
+    if (firestoreFromCache) return 'connecting';
+    return 'connected';
+  }, [browserOnline, authReady, authUser, profile, firestoreFromCache]);
 
   // 1. Firebase Auth Listener + Persistence + Mobile Redirect Result
   useEffect(() => {
@@ -178,9 +259,14 @@ export function useCitySync({
         setProfile(null);
         setNeedsProfileSetup(false);
         setPublicPlayers([]);
-        setRawTeams([]);
+        setPlayerLastSeenMs({});
+        setQueryTeams([]);
+        setCaptainTeamsById({});
+        setExtraTeamsById({});
+        setMyMemberTeamIds([]);
         setRawTeamsLoaded(false);
         setMembersByTeam({});
+        setPresenceByTeam({});
         setRequestsByTeam({});
         setBlocksByTeam({});
         setCustomBlueprintsByTeam({});
@@ -188,6 +274,7 @@ export function useCitySync({
         setTeamChats({});
         setCityChat([]);
         setIncomingInvites([]);
+        localLaunchedBlocksRef.current = {};
       }
     });
     return () => unsub();
@@ -199,7 +286,9 @@ export function useCitySync({
     const userPath = `users/${authUser.uid}`;
     const unsub = onSnapshot(
       doc(db, 'users', authUser.uid),
+      { includeMetadataChanges: true },
       (snap) => {
+        setFirestoreFromCache(snap.metadata.fromCache);
         if (!snap.exists()) {
           setProfile(null);
           // Avoid flashing profile-setup modal while registerWithEmail is writing the initial profile batch
@@ -232,37 +321,60 @@ export function useCitySync({
     return () => unsub();
   }, [authReady, authUser]);
 
-  // 3. Online Presence Heartbeat (only once profile exists)
+  // 3. Online Presence Heartbeat (every 5s + lifecycle events)
   useEffect(() => {
     if (!authReady || !authUser || !profile) return;
     const pubRef = doc(db, 'publicPlayers', authUser.uid);
-    const setOnline = (online: boolean) => {
+    const pushOnline = (online: boolean) => {
       updateDoc(pubRef, {
         online,
         lastSeenAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     };
-    setOnline(true);
-    const onBeforeUnload = () => setOnline(false);
-    window.addEventListener('beforeunload', onBeforeUnload);
+    pushOnline(true);
+    const heartbeat = window.setInterval(() => {
+      if (typeof navigator === 'undefined' || navigator.onLine) {
+        pushOnline(true);
+      }
+    }, 5000);
+    const onVisChange = () => {
+      if (document.visibilityState === 'visible') {
+        pushOnline(true);
+      }
+    };
+    const onUnload = () => pushOnline(false);
+    document.addEventListener('visibilitychange', onVisChange);
+    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('pagehide', onUnload);
     return () => {
-      window.removeEventListener('beforeunload', onBeforeUnload);
-      setOnline(false);
+      window.clearInterval(heartbeat);
+      document.removeEventListener('visibilitychange', onVisChange);
+      window.removeEventListener('beforeunload', onUnload);
+      window.removeEventListener('pagehide', onUnload);
+      pushOnline(false);
     };
   }, [authReady, authUser, Boolean(profile)]);
 
-  // 4. Core Global Collections (publicPlayers, teams, cityChat, cityMeta, incomingInvites)
+  // 4. Core Global Collections (publicPlayers, teams, captainTeams, myMemberships, cityChat, cityMeta, incomingInvites)
   useEffect(() => {
     if (!authReady || !authUser || !profile) return;
 
     const unsubPlayers = onSnapshot(
       collection(db, 'publicPlayers'),
       (snap) => {
+        const seenMap: Record<string, number> = {};
         const list: PublicPlayer[] = snap.docs.map((d) => {
           const v = d.data();
+          const uid = String(v.uid || d.id);
+          const seenMs = v.lastSeenAt
+            ? tsToMs(v.lastSeenAt)
+            : v.updatedAt
+              ? tsToMs(v.updatedAt)
+              : 0;
+          seenMap[uid] = seenMs;
           return {
-            uid: String(v.uid || d.id),
+            uid,
             displayName: String(v.displayName || 'Игрок'),
             avatarId: String(v.avatarId || 'architect'),
             color: String(v.color || '#7548E8'),
@@ -271,51 +383,55 @@ export function useCitySync({
             online: Boolean(v.online),
           };
         });
+        setPlayerLastSeenMs(seenMap);
         setPublicPlayers(list);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'publicPlayers'),
     );
 
     const unsubTeams = onSnapshot(
-      query(collection(db, 'teams'), orderBy('createdAt', 'asc')),
+      query(collection(db, 'teams'), orderBy('createdAt', 'desc'), limit(60)),
       (snap) => {
-        const list = snap.docs.map((d) => {
-          const v = d.data();
-          const rawMaterials = (v.materials ?? {}) as Record<string, number>;
-          const materials = {
-            ...createInitialTeamMaterials(),
-            ...rawMaterials,
-          } as Record<MaterialStockKey, number>;
-          return {
-            id: String(v.id || d.id),
-            name: String(v.name || 'Команда'),
-            emblem: String(v.emblem || 'home'),
-            color: String(v.color || '#7548E8'),
-            captainId: String(v.captainId || ''),
-            openJoin: Boolean(v.openJoin),
-            plotIndex: Number(v.plotIndex ?? 0),
-            score: Number(v.score ?? 0),
-            level: Number(v.level ?? 1),
-            completedHouse: Boolean(v.completedHouse),
-            buildMode: (v.buildMode === 'turn_based' ? 'turn_based' : 'free') as BuildMode,
-            currentTurnPlayerId: v.currentTurnPlayerId ? String(v.currentTurnPlayerId) : null,
-            blueprintId: String(v.blueprintId || 'cottage'),
-            materials,
-            slingshotSlots: Array.isArray(v.slingshotSlots)
-              ? (v.slingshotSlots as SlingshotSlot[])
-              : createDefaultSlingshotSlots(),
-            timer: (v.timer as BuildTimer | null) ?? null,
-            election: (v.election as CaptainElection | null) ?? null,
-            dynamiteLock: (v.dynamiteLock as DynamiteLockState | null) ?? null,
-            likes: Array.isArray(v.likes) ? v.likes.map(String) : [],
-            votes: Array.isArray(v.votes) ? v.votes.map(String) : [],
-            createdAt: tsToMs(v.createdAt),
-          };
-        });
-        setRawTeams(list);
+        const list = snap.docs.map((d) => parseTeamDoc(d.id, d.data() as Record<string, unknown>));
+        setQueryTeams(list);
         setRawTeamsLoaded(true);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'teams'),
+    );
+
+    const unsubCaptainTeams = onSnapshot(
+      query(collection(db, 'teams'), where('captainId', '==', authUser.uid)),
+      (snap) => {
+        const map: Record<string, RawTeamData> = {};
+        for (const d of snap.docs) {
+          const parsed = parseTeamDoc(d.id, d.data() as Record<string, unknown>);
+          map[parsed.id] = parsed;
+        }
+        setCaptainTeamsById(map);
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'teams'),
+    );
+
+    const unsubMyMemberships = onSnapshot(
+      query(collectionGroup(db, 'members'), where('uid', '==', authUser.uid)),
+      (snap) => {
+        const ids = Array.from(
+          new Set(
+            snap.docs
+              .map((d) => String(d.data().teamId || d.ref.parent.parent?.id || ''))
+              .filter(Boolean),
+          ),
+        );
+        setMyMemberTeamIds(ids);
+      },
+      (err) => {
+        const code = (err as { code?: string })?.code ?? '';
+        // Fallback if collectionGroup single-field index is not provisioned yet
+        if (code === 'failed-precondition' || code === 'permission-denied') {
+          return;
+        }
+        handleFirestoreError(err, OperationType.LIST, 'members');
+      },
     );
 
     const unsubCityChat = onSnapshot(
@@ -375,33 +491,102 @@ export function useCitySync({
         });
         setIncomingInvites(list);
       },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'invites'),
+      (err) => {
+        const code = (err as { code?: string })?.code ?? '';
+        if (code === 'failed-precondition') return;
+        handleFirestoreError(err, OperationType.LIST, 'invites');
+      },
     );
 
     return () => {
       unsubPlayers();
       unsubTeams();
+      unsubCaptainTeams();
+      unsubMyMemberships();
       unsubCityChat();
       unsubMeta();
       unsubInvites();
     };
   }, [authReady, authUser, Boolean(profile)]);
 
-  // 5. Subscribe to members, blocks & joinRequests for visible teams (bounded to active teams)
+  const myPubTeamId = useMemo(
+    () => (authUser ? publicPlayers.find((p) => p.uid === authUser.uid)?.teamId ?? null : null),
+    [publicPlayers, authUser],
+  );
+
+  // 4b. Direct doc listeners for any user/active teams outside the recent 60 window
+  const queryTeamIdsKey = useMemo(() => queryTeams.map((t) => t.id).join('|'), [queryTeams]);
+  const extraTargetsKey = useMemo(() => {
+    const known = new Set<string>([
+      ...queryTeams.map((t) => t.id),
+      ...Object.keys(captainTeamsById),
+    ]);
+    const candidates = Array.from(
+      new Set([activeTeamId, myPubTeamId, ...myMemberTeamIds].filter((id): id is string => Boolean(id))),
+    );
+    return candidates.filter((id) => !known.has(id)).sort().join('|');
+  }, [queryTeamIdsKey, captainTeamsById, activeTeamId, myPubTeamId, myMemberTeamIds]);
+
+  useEffect(() => {
+    if (!authReady || !authUser || !profile) return;
+    const ids = extraTargetsKey ? extraTargetsKey.split('|').filter(Boolean) : [];
+    if (ids.length === 0) return;
+
+    const unsubs: (() => void)[] = [];
+    for (const tid of ids) {
+      unsubs.push(
+        onSnapshot(
+          doc(db, 'teams', tid),
+          (snap) => {
+            if (!snap.exists()) {
+              setExtraTeamsById((prev) => {
+                if (!(tid in prev)) return prev;
+                const next = { ...prev };
+                delete next[tid];
+                return next;
+              });
+              return;
+            }
+            const parsed = parseTeamDoc(snap.id, snap.data() as Record<string, unknown>);
+            setExtraTeamsById((prev) => ({ ...prev, [tid]: parsed }));
+          },
+          () => {
+            // Ignore missing/deleted team listener errors cleanly
+          },
+        ),
+      );
+    }
+    return () => unsubs.forEach((fn) => fn());
+  }, [authReady, authUser, Boolean(profile), extraTargetsKey]);
+
+  const rawTeams = useMemo(() => {
+    const merged = new Map<string, RawTeamData>();
+    for (const t of queryTeams) merged.set(t.id, t);
+    for (const t of Object.values(captainTeamsById)) merged.set(t.id, t);
+    for (const t of Object.values(extraTeamsById)) merged.set(t.id, t);
+    return Array.from(merged.values()).sort((a, b) => a.createdAt - b.createdAt);
+  }, [queryTeams, captainTeamsById, extraTeamsById]);
+
+  const prioritizedTeamIds = useMemo(() => {
+    const priorityIds = new Set<string>();
+    if (activeTeamId) priorityIds.add(activeTeamId);
+    if (myPubTeamId) priorityIds.add(myPubTeamId);
+    for (const tid of myMemberTeamIds) priorityIds.add(tid);
+    const ordered = [
+      ...rawTeams.filter((t) => priorityIds.has(t.id)),
+      ...rawTeams.filter((t) => !priorityIds.has(t.id)),
+    ].slice(0, 60);
+    return ordered.map((t) => t.id);
+  }, [rawTeams, activeTeamId, myPubTeamId, myMemberTeamIds]);
+
+  // 5. Subscribe to members, blocks, customBlueprints & joinRequests for visible teams
   const teamIdsKey = rawTeams.map((t) => `${t.id}:${t.captainId}`).join('|');
   useEffect(() => {
     if (!authReady || !authUser || !profile || rawTeams.length === 0) return;
     const unsubs: (() => void)[] = [];
 
-    // Always include activeTeamId and any team referenced by current user's publicPlayer record
-    const myPubTeamId = publicPlayers.find((p) => p.uid === authUser.uid)?.teamId ?? null;
-    const priorityIds = new Set<string>();
-    if (activeTeamId) priorityIds.add(activeTeamId);
-    if (myPubTeamId) priorityIds.add(myPubTeamId);
-    const prioritizedTeams = [
-      ...rawTeams.filter((t) => priorityIds.has(t.id)),
-      ...rawTeams.filter((t) => !priorityIds.has(t.id)),
-    ].slice(0, 48);
+    const prioritySet = new Set(prioritizedTeamIds);
+    const prioritizedTeams = rawTeams.filter((t) => prioritySet.has(t.id));
 
     for (const t of prioritizedTeams) {
       const mPath = `teams/${t.id}/members`;
@@ -411,7 +596,6 @@ export function useCitySync({
           (snap) => {
             const list: TeamMember[] = snap.docs.map((d) => {
               const v = d.data();
-              const pub = publicPlayers.find((p) => p.uid === v.uid);
               return {
                 id: String(v.uid || d.id),
                 name: String(v.name || 'Участник'),
@@ -423,7 +607,7 @@ export function useCitySync({
                 blocksLaunched: Number(v.blocksLaunched ?? 0),
                 blocksOnPlot: Number(v.blocksOnPlot ?? 0),
                 accuracyHits: Number(v.accuracyHits ?? 0),
-                online: pub ? pub.online : v.uid === authUser.uid,
+                online: v.uid === authUser.uid,
               };
             });
             setMembersByTeam((prev) => ({ ...prev, [t.id]: list }));
@@ -437,20 +621,26 @@ export function useCitySync({
         onSnapshot(
           collection(db, 'teams', t.id, 'blocks'),
           (snap) => {
-            const list: PlacedBlock3D[] = snap.docs.map((d) => {
+            const serverList: PlacedBlock3D[] = snap.docs.map((d) => {
               const v = d.data();
               const rawScale = Array.isArray(v.scale) && v.scale.length === 3
                 ? ([Number(v.scale[0]) || 1, Number(v.scale[1]) || 1, Number(v.scale[2]) || 1] as [number, number, number])
                 : undefined;
+              const rawVel = Array.isArray(v.velocity) && v.velocity.length === 3
+                ? ([Number(v.velocity[0]) || 0, Number(v.velocity[1]) || 0, Number(v.velocity[2]) || 0] as [number, number, number])
+                : undefined;
               return {
                 id: String(v.id || d.id),
                 teamId: t.id,
+                projectId: v.projectId ? String(v.projectId) : null,
+                actionId: v.actionId ? String(v.actionId) : undefined,
+                launchSeq: typeof v.launchSeq === 'number' ? v.launchSeq : undefined,
                 shapeId: v.shapeId,
                 materialId: v.materialId,
                 position: v.position as [number, number, number],
                 quaternion: v.quaternion as [number, number, number, number],
                 ...(rawScale ? { scale: rawScale } : {}),
-                velocity: v.velocity as [number, number, number] | undefined,
+                ...(rawVel ? { velocity: rawVel } : {}),
                 ownerId: String(v.ownerId || ''),
                 ownerName: String(v.ownerName || 'Игрок'),
                 ownerColor: String(v.ownerColor || '#7548E8'),
@@ -463,6 +653,19 @@ export function useCitySync({
                 createdAt: tsToMs(v.createdAt),
               };
             });
+
+            // Reconcile pending optimistic local launches once server echoes them
+            const serverIds = new Set(serverList.map((b) => b.id));
+            for (const id of Object.keys(localLaunchedBlocksRef.current)) {
+              const pending = localLaunchedBlocksRef.current[id];
+              if (pending && pending.teamId === t.id && serverIds.has(id)) {
+                delete localLaunchedBlocksRef.current[id];
+              }
+            }
+            const pendingLocal = Object.values(localLaunchedBlocksRef.current).filter(
+              (b) => b.teamId === t.id && !serverIds.has(b.id),
+            );
+            const list = pendingLocal.length > 0 ? [...serverList, ...pendingLocal] : serverList;
 
             // Detect remote launches & removals for live 3D physics sync
             const prevIds = prevBlockIdsRef.current[t.id];
@@ -578,16 +781,16 @@ export function useCitySync({
     return () => {
       unsubs.forEach((fn) => fn());
     };
-  }, [authReady, authUser, Boolean(profile), teamIdsKey, activeTeamId]);
+  }, [authReady, authUser, Boolean(profile), teamIdsKey, activeTeamId, myPubTeamId, myMemberTeamIds.join('|')]);
 
-  // 6. Active Team ScoreLogs & TeamChat
+  // 6. Active Team ScoreLogs, Live 3D Presence & TeamChat
   const myTeamIdFromMembers = useMemo(() => {
     if (!authUser) return null;
     for (const [tid, mems] of Object.entries(membersByTeam)) {
       if (mems.some((m) => m.id === authUser.uid)) return tid;
     }
-    return null;
-  }, [membersByTeam, authUser]);
+    return myMemberTeamIds[0] ?? null;
+  }, [membersByTeam, authUser, myMemberTeamIds]);
 
   const subscribedTeamId = activeTeamId ?? myTeamIdFromMembers;
 
@@ -614,6 +817,44 @@ export function useCitySync({
         setScoreLogsByTeam((prev) => ({ ...prev, [subscribedTeamId]: list }));
       },
       (err) => handleFirestoreError(err, OperationType.LIST, logsPath),
+    );
+
+    const presencePath = `teams/${subscribedTeamId}/presence`;
+    const unsubPresence = onSnapshot(
+      query(collection(db, 'teams', subscribedTeamId, 'presence'), where('teamId', '==', subscribedTeamId)),
+      (snap) => {
+        const list: TeamPlayerPresence[] = snap.docs.map((d) => {
+          const v = d.data();
+          const posArr = Array.isArray(v.position) && v.position.length === 3
+            ? ([Number(v.position[0]) || 0, Number(v.position[1]) || 0, Number(v.position[2]) || 0] as [number, number, number])
+            : ([0, 0, 0] as [number, number, number]);
+          return {
+            uid: String(v.uid || d.id),
+            teamId: subscribedTeamId,
+            displayName: String(v.displayName || 'Участник'),
+            avatarId: String(v.avatarId || 'architect'),
+            color: String(v.color || '#7548E8'),
+            role: v.role === 'captain' || v.role === 'helper' ? v.role : 'member',
+            slingshotSlotId: String(v.slingshotSlotId || 'slot-sw'),
+            status: (v.status === 'in_game' || v.status === 'connecting' || v.status === 'offline'
+              ? v.status
+              : 'connecting') as PresenceStatus,
+            position: posArr,
+            lookYaw: Number(v.lookYaw ?? 0),
+            aiming: Boolean(v.aiming),
+            pullRatio: Number(v.pullRatio ?? 0),
+            aimYawDeg: Number(v.aimYawDeg ?? 0),
+            aimPitchDeg: Number(v.aimPitchDeg ?? 0),
+            heldShapeId: v.heldShapeId ? (String(v.heldShapeId) as MaterialStockKey) : null,
+            heldMaterialId: v.heldMaterialId ? (String(v.heldMaterialId) as MaterialId) : null,
+            lastAction: v.lastAction ? String(v.lastAction) : null,
+            seq: Number(v.seq ?? 0),
+            lastSeenAt: v.lastSeenAt ? tsToMs(v.lastSeenAt) : (v.updatedAt ? tsToMs(v.updatedAt) : 0),
+          };
+        });
+        setPresenceByTeam((prev) => ({ ...prev, [subscribedTeamId]: list }));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, presencePath),
     );
 
     const isMemberOfSub = (membersByTeam[subscribedTeamId] ?? []).some((m) => m.id === authUser.uid);
@@ -652,6 +893,7 @@ export function useCitySync({
 
     return () => {
       unsubLogs();
+      unsubPresence();
       unsubChat?.();
     };
   }, [authReady, authUser, Boolean(profile), subscribedTeamId, membersByTeam[subscribedTeamId ?? '']?.length]);
@@ -659,9 +901,20 @@ export function useCitySync({
   const teamsHydrated = useMemo(() => {
     if (!authReady || !authUser || !profile) return false;
     if (!rawTeamsLoaded) return false;
-    if (rawTeams.length === 0) return true;
-    return rawTeams.slice(0, 48).every((t) => Array.isArray(membersByTeam[t.id]));
-  }, [authReady, authUser, Boolean(profile), rawTeamsLoaded, rawTeams, membersByTeam]);
+    if (prioritizedTeamIds.length === 0) return true;
+    return prioritizedTeamIds.every((id) => Array.isArray(membersByTeam[id]));
+  }, [authReady, authUser, Boolean(profile), rawTeamsLoaded, prioritizedTeamIds, membersByTeam]);
+
+  // Keep publicPlayers/{uid}.teamId in sync with authoritative members subcollection
+  useEffect(() => {
+    if (!authUser || !profile || !teamsHydrated) return;
+    if (myTeamIdFromMembers !== myPubTeamId) {
+      updateDoc(doc(db, 'publicPlayers', authUser.uid), {
+        teamId: myTeamIdFromMembers,
+        updatedAt: serverTimestamp(),
+      }).catch(() => {});
+    }
+  }, [authUser, Boolean(profile), teamsHydrated, myTeamIdFromMembers, myPubTeamId]);
 
   // Verify existing team membership from live state + Firestore directly before ever creating a new plot
   const resolveExistingTeamId = useCallback(async (): Promise<string | null> => {
@@ -669,7 +922,9 @@ export function useCitySync({
     const uid = authUser?.uid;
     if (!uid) return null;
 
-    // Check publicPlayers cache & Firestore doc
+    if (myMemberTeamIds.length > 0) return myMemberTeamIds[0];
+
+    // Check publicPlayers cache
     const cachedPubTeamId = publicPlayers.find((p) => p.uid === uid)?.teamId ?? null;
     if (cachedPubTeamId) {
       const mSnap = await getDoc(doc(db, 'teams', cachedPubTeamId, 'members', uid)).catch(() => null);
@@ -677,6 +932,28 @@ export function useCitySync({
     }
 
     try {
+      // 1. Direct query where user is captain
+      const capSnap = await getDocs(query(collection(db, 'teams'), where('captainId', '==', uid))).catch(() => null);
+      if (capSnap && capSnap.docs.length > 0) {
+        const tid = capSnap.docs[0].id;
+        updateDoc(doc(db, 'publicPlayers', uid), { teamId: tid, updatedAt: serverTimestamp() }).catch(() => {});
+        return tid;
+      }
+
+      // 2. CollectionGroup lookup across all teams/{tid}/members
+      const cgSnap = await getDocs(
+        query(collectionGroup(db, 'members'), where('uid', '==', uid), limit(1)),
+      ).catch(() => null);
+      if (cgSnap && cgSnap.docs.length > 0) {
+        const d = cgSnap.docs[0];
+        const tid = String(d.data()?.teamId || d.ref.parent.parent?.id || '');
+        if (tid) {
+          updateDoc(doc(db, 'publicPlayers', uid), { teamId: tid, updatedAt: serverTimestamp() }).catch(() => {});
+          return tid;
+        }
+      }
+
+      // 3. Check publicPlayers Firestore doc directly
       const pubSnap = await getDoc(doc(db, 'publicPlayers', uid));
       const pubTeamId = pubSnap.exists() ? (pubSnap.data()?.teamId as string | null) : null;
       if (pubTeamId) {
@@ -684,50 +961,107 @@ export function useCitySync({
         if (mSnap?.exists()) return pubTeamId;
       }
 
-      const teamsSnap = await getDocs(collection(db, 'teams'));
+      // 4. Fallback bounded scan of recent teams
+      const teamsSnap = await getDocs(query(collection(db, 'teams'), orderBy('createdAt', 'desc'), limit(60)));
       const candidates = teamsSnap.docs;
-      // Fast check captainId first
       const captainMatch = candidates.find((d) => d.data()?.captainId === uid);
       if (captainMatch) return captainMatch.id;
 
-      // Check member docs in parallel batches
       const checks = await Promise.all(
-        candidates.slice(0, 48).map(async (d) => {
+        candidates.map(async (d) => {
           const mSnap = await getDoc(doc(db, 'teams', d.id, 'members', uid)).catch(() => null);
           return mSnap?.exists() ? d.id : null;
         }),
       );
-      return checks.find((id): id is string => Boolean(id)) ?? null;
+      const foundId = checks.find((id): id is string => Boolean(id)) ?? null;
+      if (foundId) {
+        updateDoc(doc(db, 'publicPlayers', uid), { teamId: foundId, updatedAt: serverTimestamp() }).catch(() => {});
+      }
+      return foundId;
     } catch {
       return myTeamIdFromMembers ?? null;
     }
-  }, [myTeamIdFromMembers, authUser, publicPlayers]);
+  }, [myTeamIdFromMembers, myMemberTeamIds, authUser, publicPlayers]);
 
-  // Combine CityState seamlessly
+  // Combine CityState seamlessly with presence freshness & server-derived online indicators
   const city: CityState = useMemo(() => {
     const pubOnlineMap = new Map(publicPlayers.map((p) => [p.uid, p.online]));
+    const now = presenceTickMs;
+    const adjustedPlayers = publicPlayers.map((p) => {
+      const seen = playerLastSeenMs[p.uid] ?? 0;
+      const freshOnline =
+        p.uid === authUser?.uid
+          ? connectionState === 'connected'
+          : Boolean(p.online) && (seen === 0 || now - seen < 35000);
+      return { ...p, online: freshOnline };
+    });
+
     const teams: TeamData[] = rawTeams.map((t) => {
-      const members = (membersByTeam[t.id] ?? []).map((m) => ({
-        ...m,
-        online: pubOnlineMap.get(m.id) ?? m.online,
-      }));
+      const teamPresenceRaw = presenceByTeam[t.id] ?? [];
+      const teamPresence: TeamPlayerPresence[] = teamPresenceRaw.map((pr) => {
+        const ageMs = pr.lastSeenAt > 0 ? now - pr.lastSeenAt : 0;
+        let status: PresenceStatus = pr.status;
+        if (pr.uid === authUser?.uid) {
+          status = connectionState === 'connected' ? 'in_game' : connectionState;
+        } else if (status !== 'offline') {
+          if (ageMs > 60000) status = 'offline';
+          else if (ageMs > 25000) status = 'connecting';
+        }
+        return { ...pr, status };
+      });
+      const presenceMap = new Map(teamPresence.map((pr) => [pr.uid, pr]));
+
+      const members = (membersByTeam[t.id] ?? []).map((m) => {
+        const pr = presenceMap.get(m.id);
+        const pubSeen = playerLastSeenMs[m.id] ?? 0;
+        const pubOnline = pubOnlineMap.get(m.id);
+        const isFresh =
+          pr != null
+            ? pr.status !== 'offline'
+            : Boolean(pubOnline) && (pubSeen === 0 || now - pubSeen < 35000);
+        return {
+          ...m,
+          online: m.id === authUser?.uid ? connectionState === 'connected' : isFresh,
+        };
+      });
+
       return {
         ...t,
         members,
+        presence: teamPresence,
         joinRequests: requestsByTeam[t.id] ?? [],
         blocks: blocksByTeam[t.id] ?? [],
         scoreLogs: scoreLogsByTeam[t.id] ?? [],
         customBlueprints: customBlueprintsByTeam[t.id] ?? [],
       };
     });
-    return {
+
+    const nextCity: CityState = {
       teams,
       targetHouses,
       cityChat,
       teamChats,
-      onlinePlayers: publicPlayers,
+      onlinePlayers: adjustedPlayers,
     };
-  }, [rawTeams, membersByTeam, requestsByTeam, blocksByTeam, scoreLogsByTeam, customBlueprintsByTeam, targetHouses, cityChat, teamChats, publicPlayers]);
+    cityRef.current = nextCity;
+    return nextCity;
+  }, [
+    rawTeams,
+    membersByTeam,
+    presenceByTeam,
+    requestsByTeam,
+    blocksByTeam,
+    scoreLogsByTeam,
+    customBlueprintsByTeam,
+    targetHouses,
+    cityChat,
+    teamChats,
+    publicPlayers,
+    playerLastSeenMs,
+    presenceTickMs,
+    authUser,
+    connectionState,
+  ]);
 
   // --- AUTH ACTIONS ---
   const createAccountRecords = async (
@@ -1075,10 +1409,11 @@ export function useCitySync({
     async (teamId: string) => {
       const p = profileRef.current;
       if (!p) return;
-      const team = city.teams.find((t) => t.id === teamId);
+      const team = (cityRef.current?.teams ?? city.teams).find((t) => t.id === teamId);
       if (!team) return;
       const batch = writeBatch(db);
       batch.delete(doc(db, 'teams', teamId, 'members', p.id));
+      batch.delete(doc(db, 'teams', teamId, 'presence', p.id));
       batch.update(doc(db, 'publicPlayers', p.id), {
         teamId: null,
         updatedAt: serverTimestamp(),
@@ -1130,6 +1465,7 @@ export function useCitySync({
         await leaveTeam(myTeamIdFromMembers);
       }
       const teamId = `team-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const projectId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
       const cleanRawName = sanitizeText(params.name, 32);
       const fallbackName = sanitizeText(`Участок ${p.name}`, 32);
       const name =
@@ -1142,7 +1478,7 @@ export function useCitySync({
       const safeMemberScore = Math.max(0, Math.min(1000000, Math.round(Number(p.points) || 100)));
       const emblem = sanitizeText(params.emblem, 24) || 'home';
       const color = sanitizeText(params.color, 16) || p.color || '#7548E8';
-      const usedPlots = new Set(city.teams.map((t) => t.plotIndex));
+      const usedPlots = new Set((cityRef.current?.teams ?? city.teams).map((t) => t.plotIndex));
       let nextPlot = 0;
       while (usedPlots.has(nextPlot)) nextPlot += 1;
 
@@ -1156,6 +1492,7 @@ export function useCitySync({
       const batch = writeBatch(db);
       batch.set(doc(db, 'teams', teamId), {
         id: teamId,
+        projectId,
         name,
         emblem,
         color,
@@ -1222,35 +1559,33 @@ export function useCitySync({
 
       // Immediately reflect created team & captain membership locally before onSnapshot settles
       const nowMs = Date.now();
-      setRawTeams((prev) => {
-        if (prev.some((t) => t.id === teamId)) return prev;
-        return [
-          ...prev,
-          {
-            id: teamId,
-            name,
-            emblem,
-            color,
-            captainId: p.id,
-            openJoin: openJoinVal,
-            plotIndex: nextPlot,
-            score: 0,
-            level: 1,
-            completedHouse: false,
-            buildMode: chosenBuildMode,
-            currentTurnPlayerId: p.id,
-            blueprintId: chosenBlueprint,
-            materials: initialMaterials,
-            slingshotSlots: slots,
-            timer: null,
-            election: null,
-            dynamiteLock: null,
-            likes: [],
-            votes: [],
-            createdAt: nowMs,
-          },
-        ];
-      });
+      const newTeamObj: RawTeamData = {
+        id: teamId,
+        projectId,
+        name,
+        emblem,
+        color,
+        captainId: p.id,
+        openJoin: openJoinVal,
+        plotIndex: nextPlot,
+        score: 0,
+        level: 1,
+        completedHouse: false,
+        buildMode: chosenBuildMode,
+        currentTurnPlayerId: p.id,
+        blueprintId: chosenBlueprint,
+        materials: initialMaterials,
+        slingshotSlots: slots,
+        timer: null,
+        election: null,
+        dynamiteLock: null,
+        likes: [],
+        votes: [],
+        createdAt: nowMs,
+      };
+      setCaptainTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
+      setExtraTeamsById((prev) => ({ ...prev, [teamId]: newTeamObj }));
+      setMyMemberTeamIds((prev) => (prev.includes(teamId) ? prev : [...prev, teamId]));
       setMembersByTeam((prev) => ({
         ...prev,
         [teamId]: [
@@ -1332,13 +1667,15 @@ export function useCitySync({
         }
 
         // Optimistically update local membership so Arena loads immediately as an active player
-        setRawTeams((prev) =>
-          prev.map((t) =>
-            t.id === teamId
-              ? { ...t, slingshotSlots: updatedSlots, currentTurnPlayerId: nextTurnPlayerId }
-              : t,
-          ),
+        const patchSlots = (t: RawTeamData): RawTeamData =>
+          t.id === teamId
+            ? { ...t, slingshotSlots: updatedSlots, currentTurnPlayerId: nextTurnPlayerId }
+            : t;
+        setQueryTeams((prev) => prev.map(patchSlots));
+        setExtraTeamsById((prev) =>
+          prev[teamId] ? { ...prev, [teamId]: patchSlots(prev[teamId]) } : prev,
         );
+        setMyMemberTeamIds((prev) => (prev.includes(teamId) ? prev : [...prev, teamId]));
         setMembersByTeam((prev) => {
           const existing = prev[teamId] ?? [];
           if (existing.some((m) => m.id === p.id)) return prev;
@@ -1440,10 +1777,11 @@ export function useCitySync({
 
   const kickMember = useCallback(
     async (teamId: string, playerId: string) => {
-      const team = city.teams.find((t) => t.id === teamId);
+      const team = (cityRef.current?.teams ?? city.teams).find((t) => t.id === teamId);
       if (!team) return;
       const batch = writeBatch(db);
       batch.delete(doc(db, 'teams', teamId, 'members', playerId));
+      batch.delete(doc(db, 'teams', teamId, 'presence', playerId));
       const updatedSlots = team.slingshotSlots.map((s) =>
         s.playerId === playerId ? { ...s, playerId: null } : s,
       );
@@ -1793,202 +2131,389 @@ export function useCitySync({
     [city.teams],
   );
 
-  const launchBlock = useCallback(
-    async (block: PlacedBlock3D) => {
+  const publishTeamPresence = useCallback(
+    async (
+      teamId: string,
+      state: {
+        slingshotSlotId: string;
+        status?: PresenceStatus;
+        position: [number, number, number];
+        lookYaw: number;
+        aiming: boolean;
+        pullRatio: number;
+        aimYawDeg: number;
+        aimPitchDeg: number;
+        heldShapeId?: string | null;
+        heldMaterialId?: MaterialId | null;
+        lastAction?: string | null;
+        immediate?: boolean;
+      },
+    ) => {
       const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === block.teamId);
-      if (!p || !team) return;
+      const team = cityRef.current?.teams.find((t) => t.id === teamId);
+      const member = p && team ? team.members.find((m) => m.id === p.id) : undefined;
+      if (!p || !team || !member) return;
 
-      const curStock = team.materials[block.shapeId] ?? 0;
-      if (curStock <= 0) return;
-
-      const member = team.members.find((m) => m.id === p.id);
-      const nextMaterials = { ...team.materials, [block.shapeId]: Math.max(0, curStock - 1) };
-
-      let nextTurn = team.currentTurnPlayerId;
-      if (team.buildMode === 'turn_based' && team.members.length > 0) {
-        const idx = team.members.findIndex((m) => m.id === p.id);
-        const nextIdx = (idx + 1) % team.members.length;
-        nextTurn = team.members[nextIdx].id;
+      const now = Date.now();
+      if (!state.immediate && now - lastPresenceSentAtRef.current < 130) {
+        return;
       }
+      lastPresenceSentAtRef.current = now;
+      presenceSeqRef.current += 1;
 
-      const launchPts = 15;
-      const nextTeamScore = team.score + launchPts;
+      const clamp = (n: number, lo: number, hi: number) =>
+        Math.max(lo, Math.min(hi, Number.isFinite(n) ? n : 0));
 
-      const batch = writeBatch(db);
-      batch.set(doc(db, 'teams', team.id, 'blocks', block.id), {
-        id: block.id,
-        teamId: team.id,
-        shapeId: block.shapeId,
-        materialId: block.materialId,
-        position: block.position,
-        quaternion: block.quaternion,
-        ...(block.scale ? { scale: block.scale } : {}),
-        ownerId: p.id,
-        ownerName: p.name,
-        ownerColor: p.color,
-        settled: false,
-        onPlot: false,
-        isFoundation: Boolean(block.isFoundation),
-        magnetLinks: [],
-        blueprintSlotId: block.blueprintSlotId ?? null,
-        accuracyBonus: 0,
-        createdAt: serverTimestamp(),
+      const payload: Record<string, unknown> = {
+        uid: p.id,
+        teamId,
+        displayName: sanitizeText(p.name, 24) || 'Игрок',
+        avatarId: sanitizeText(p.avatarId, 24) || 'architect',
+        color: sanitizeText(p.color, 16) || '#7548E8',
+        role: member.role,
+        slingshotSlotId: sanitizeText(state.slingshotSlotId || member.slingshotSlotId, 32) || 'slot-sw',
+        status: state.status ?? (connectionState === 'connected' ? 'in_game' : connectionState),
+        position: [
+          Math.round(clamp(state.position[0], -200, 200) * 100) / 100,
+          Math.round(clamp(state.position[1], -20, 120) * 100) / 100,
+          Math.round(clamp(state.position[2], -200, 200) * 100) / 100,
+        ],
+        lookYaw: Math.round(clamp(state.lookYaw, -10, 10) * 1000) / 1000,
+        aiming: Boolean(state.aiming),
+        pullRatio: Math.round(clamp(state.pullRatio, 0, 1) * 1000) / 1000,
+        aimYawDeg: Math.round(clamp(state.aimYawDeg, -180, 180) * 10) / 10,
+        aimPitchDeg: Math.round(clamp(state.aimPitchDeg, -90, 90) * 10) / 10,
+        heldShapeId: state.heldShapeId ? sanitizeText(state.heldShapeId, 32) : null,
+        heldMaterialId: state.heldMaterialId ? sanitizeText(state.heldMaterialId, 24) : null,
+        seq: presenceSeqRef.current,
+        lastSeenAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
-      });
-
-      batch.update(doc(db, 'teams', team.id), {
-        materials: nextMaterials,
-        currentTurnPlayerId: nextTurn,
-        score: nextTeamScore,
-        level: 1 + Math.floor(nextTeamScore / 250),
-        updatedAt: serverTimestamp(),
-      });
-
-      if (member) {
-        batch.update(doc(db, 'teams', team.id, 'members', p.id), {
-          blocksLaunched: member.blocksLaunched + 1,
-          score: member.score + launchPts,
-          updatedAt: serverTimestamp(),
-        });
+      };
+      if (state.lastAction !== undefined) {
+        payload.lastAction = state.lastAction ? sanitizeText(state.lastAction, 64) : null;
       }
-
-      batch.update(doc(db, 'users', p.id), {
-        points: p.points + launchPts,
-        xp: p.xp + launchPts,
-        level: 1 + Math.floor((p.xp + launchPts) / 250),
-        updatedAt: serverTimestamp(),
-      });
-      batch.update(doc(db, 'publicPlayers', p.id), {
-        points: p.points + launchPts,
-        updatedAt: serverTimestamp(),
-      });
-
-      writeScoreLog(batch, team.id, p.id, p.name, launchPts, 'Запуск строительного блока', 'launch');
 
       try {
-        await batch.commit();
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `teams/${team.id}/blocks/${block.id}`);
+        await setDoc(doc(db, 'teams', teamId, 'presence', p.id), payload);
+      } catch {
+        // Presence updates are non-fatal if team was left/removed concurrently
       }
     },
-    [city.teams],
+    [connectionState],
   );
 
-  const syncBlocks = useCallback(
-    async (teamId: string, updates: PlacedBlock3D[]) => {
-      const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === teamId);
-      if (!p || !team || updates.length === 0) return;
+  const launchBlock = useCallback(async (block: PlacedBlock3D) => {
+    const p = profileRef.current;
+    if (!p) return;
 
-      const byId = new Map(team.blocks.map((b) => [b.id, b]));
-      const batch = writeBatch(db);
-      let teamDelta = 0;
-      const ownerDeltas: Record<string, { name: string; scoreDelta: number; plotCount: number; accCount: number }> = {};
+    launchSeqRef.current += 1;
+    const seq = block.launchSeq ?? launchSeqRef.current;
+    const actionId = block.actionId ?? block.id;
+    const optimisticBlock: PlacedBlock3D = {
+      ...block,
+      actionId,
+      launchSeq: seq,
+      ownerId: p.id,
+      ownerName: p.name,
+      ownerColor: p.color,
+    };
+    localLaunchedBlocksRef.current[block.id] = optimisticBlock;
 
-      let wroteAny = false;
-      for (const u of updates) {
-        const existing = byId.get(u.id);
-        if (!existing) continue;
-        wroteAny = true;
+    const teamRef = doc(db, 'teams', block.teamId);
+    const blockRef = doc(db, 'teams', block.teamId, 'blocks', block.id);
+    const memberRef = doc(db, 'teams', block.teamId, 'members', p.id);
+    const userRef = doc(db, 'users', p.id);
+    const pubRef = doc(db, 'publicPlayers', p.id);
+    const logId = `log-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const logRef = doc(db, 'teams', block.teamId, 'scoreLogs', logId);
 
-        let newAccuracyBonus = existing.accuracyBonus ?? 0;
-        let newlyLanded = false;
-        if (!existing.onPlot && u.onPlot) {
-          newlyLanded = true;
-          const accPts = u.accuracyBonus ?? 0;
-          newAccuracyBonus = accPts;
-          const totalBlockReward = 25 + accPts;
-          teamDelta += totalBlockReward;
-          const rec = ownerDeltas[existing.ownerId] ?? {
-            name: existing.ownerName,
-            scoreDelta: 0,
-            plotCount: 0,
-            accCount: 0,
-          };
-          rec.scoreDelta += totalBlockReward;
-          rec.plotCount += 1;
-          if (accPts > 0) rec.accCount += 1;
-          ownerDeltas[existing.ownerId] = rec;
+    try {
+      await runTransaction(db, async (tx) => {
+        const [teamSnap, blockSnap, memberSnap, userSnap] = await Promise.all([
+          tx.get(teamRef),
+          tx.get(blockRef),
+          tx.get(memberRef),
+          tx.get(userRef),
+        ]);
+        if (!teamSnap.exists() || blockSnap.exists()) return;
 
-          if (accPts > 0) {
-            writeScoreLog(
-              batch,
-              teamId,
-              existing.ownerId,
-              existing.ownerName,
-              accPts,
-              'Точное попадание в чертёж!',
-              'accuracy',
-            );
-          } else {
-            writeScoreLog(
-              batch,
-              teamId,
-              existing.ownerId,
-              existing.ownerName,
-              25,
-              'Блок закреплён на площадке',
-              'blueprint',
-            );
+        const tData = teamSnap.data();
+        const materials = {
+          ...createInitialTeamMaterials(),
+          ...((tData.materials ?? {}) as Record<string, number>),
+        } as Record<MaterialStockKey, number>;
+        const curStock = Number(materials[block.shapeId] ?? 0);
+        if (curStock <= 0) return;
+
+        const nextMaterials = { ...materials, [block.shapeId]: Math.max(0, curStock - 1) };
+        const slots = Array.isArray(tData.slingshotSlots) ? (tData.slingshotSlots as SlingshotSlot[]) : [];
+        const activeMembers = (cityRef.current?.teams.find((t) => t.id === block.teamId)?.members ?? []);
+        let nextTurn = (tData.currentTurnPlayerId as string | null) ?? null;
+        if (tData.buildMode === 'turn_based' && activeMembers.length > 0) {
+          const idx = activeMembers.findIndex((m) => m.id === p.id);
+          const nextIdx = idx >= 0 ? (idx + 1) % activeMembers.length : 0;
+          nextTurn = activeMembers[nextIdx]?.id ?? nextTurn;
+        } else if (tData.buildMode === 'turn_based' && slots.length > 0) {
+          const occupying = slots.filter((s) => Boolean(s.playerId)).map((s) => s.playerId as string);
+          if (occupying.length > 0) {
+            const idx = occupying.indexOf(p.id);
+            nextTurn = occupying[(idx + 1) % occupying.length];
           }
         }
 
-        batch.update(doc(db, 'teams', teamId, 'blocks', u.id), {
-          position: u.position,
-          quaternion: u.quaternion,
-          settled: u.settled,
-          onPlot: u.onPlot,
-          isFoundation: Boolean(u.isFoundation),
-          magnetLinks: (u.magnetLinks ?? []).slice(0, 12),
-          blueprintSlotId: u.blueprintSlotId ?? existing.blueprintSlotId ?? null,
-          accuracyBonus: newlyLanded ? newAccuracyBonus : existing.accuracyBonus ?? 0,
+        const launchPts = 15;
+        const nextTeamScore = Number(tData.score ?? 0) + launchPts;
+        const projectId = block.projectId ?? (tData.projectId ? String(tData.projectId) : `proj-${block.teamId}`);
+
+        tx.set(blockRef, {
+          id: block.id,
+          teamId: block.teamId,
+          projectId,
+          actionId,
+          launchSeq: seq,
+          shapeId: block.shapeId,
+          materialId: block.materialId,
+          position: block.position,
+          quaternion: block.quaternion,
+          ...(block.scale ? { scale: block.scale } : {}),
+          ...(block.velocity ? { velocity: block.velocity } : {}),
+          ownerId: p.id,
+          ownerName: sanitizeText(p.name, 24) || 'Игрок',
+          ownerColor: p.color,
+          settled: false,
+          onPlot: false,
+          isFoundation: Boolean(block.isFoundation),
+          magnetLinks: [],
+          blueprintSlotId: block.blueprintSlotId ?? null,
+          accuracyBonus: 0,
+          createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-      }
 
-      if (!wroteAny) return;
-
-      if (teamDelta > 0) {
-        const nextScore = team.score + teamDelta;
-        batch.update(doc(db, 'teams', teamId), {
-          score: nextScore,
-          level: 1 + Math.floor(nextScore / 250),
+        tx.update(teamRef, {
+          materials: nextMaterials,
+          currentTurnPlayerId: nextTurn,
+          score: nextTeamScore,
+          level: 1 + Math.floor(nextTeamScore / 250),
           updatedAt: serverTimestamp(),
         });
-        for (const [ownerId, delta] of Object.entries(ownerDeltas)) {
-          const m = team.members.find((mem) => mem.id === ownerId);
-          if (m) {
-            batch.update(doc(db, 'teams', teamId, 'members', ownerId), {
-              blocksOnPlot: m.blocksOnPlot + delta.plotCount,
-              accuracyHits: m.accuracyHits + delta.accCount,
-              score: m.score + delta.scoreDelta,
-              updatedAt: serverTimestamp(),
-            });
-          }
-          if (ownerId === p.id) {
-            const cappedGain = Math.min(500, delta.scoreDelta);
-            batch.update(doc(db, 'users', p.id), {
-              points: p.points + cappedGain,
-              xp: p.xp + cappedGain,
-              updatedAt: serverTimestamp(),
-            });
-            batch.update(doc(db, 'publicPlayers', p.id), {
-              points: p.points + cappedGain,
-              updatedAt: serverTimestamp(),
-            });
-          }
+
+        if (memberSnap.exists()) {
+          const mData = memberSnap.data();
+          tx.update(memberRef, {
+            blocksLaunched: Number(mData.blocksLaunched ?? 0) + 1,
+            score: Number(mData.score ?? 0) + launchPts,
+            updatedAt: serverTimestamp(),
+          });
         }
-      }
+
+        const uPoints = userSnap.exists() ? Number(userSnap.data().points ?? p.points) : p.points;
+        const uXp = userSnap.exists() ? Number(userSnap.data().xp ?? p.xp) : p.xp;
+        tx.update(userRef, {
+          points: uPoints + launchPts,
+          xp: uXp + launchPts,
+          level: 1 + Math.floor((uXp + launchPts) / 250),
+          updatedAt: serverTimestamp(),
+        });
+        tx.update(pubRef, {
+          points: uPoints + launchPts,
+          updatedAt: serverTimestamp(),
+        });
+
+        tx.set(logRef, {
+          id: logId,
+          teamId: block.teamId,
+          playerId: p.id,
+          playerName: sanitizeText(p.name, 24) || 'Игрок',
+          delta: launchPts,
+          reason: 'Запуск строительного блока',
+          category: 'launch',
+          createdAt: serverTimestamp(),
+        });
+      });
+    } catch (err) {
+      delete localLaunchedBlocksRef.current[block.id];
+      handleFirestoreError(err, OperationType.WRITE, `teams/${block.teamId}/blocks/${block.id}`);
+    }
+  }, []);
+
+  const syncBlocks = useCallback(async (teamId: string, updates: PlacedBlock3D[]): Promise<string[]> => {
+    const p = profileRef.current;
+    if (!p || updates.length === 0) return [];
+
+    // Deduplicate keeping the latest snapshot of each block
+    const dedupedMap = new Map<string, PlacedBlock3D>();
+    for (const u of updates) dedupedMap.set(u.id, u);
+    const deduped = Array.from(dedupedMap.values());
+
+    const confirmedIds: string[] = [];
+    const CHUNK_SIZE = 24;
+
+    for (let i = 0; i < deduped.length; i += CHUNK_SIZE) {
+      const chunk = deduped.slice(i, i + CHUNK_SIZE);
+      const teamRef = doc(db, 'teams', teamId);
+      const userRef = doc(db, 'users', p.id);
+      const pubRef = doc(db, 'publicPlayers', p.id);
 
       try {
-        await batch.commit();
+        const chunkConfirmed = await runTransaction(db, async (tx) => {
+          const teamSnap = await tx.get(teamRef);
+          if (!teamSnap.exists()) return [] as string[];
+
+          const blockRefs = chunk.map((u) => doc(db, 'teams', teamId, 'blocks', u.id));
+          const [blockSnaps, userSnap] = await Promise.all([
+            Promise.all(blockRefs.map((ref) => tx.get(ref))),
+            tx.get(userRef),
+          ]);
+
+          const ownerDeltas: Record<
+            string,
+            { name: string; scoreDelta: number; plotCount: number; accCount: number }
+          > = {};
+          let teamDelta = 0;
+          const pendingScoreLogs: Array<{
+            id: string;
+            playerId: string;
+            playerName: string;
+            delta: number;
+            reason: string;
+            category: ScoreLogEntry['category'];
+          }> = [];
+          const pendingBlockWrites: Array<{
+            ref: (typeof blockRefs)[number];
+            id: string;
+            data: Record<string, unknown>;
+          }> = [];
+
+          for (let idx = 0; idx < chunk.length; idx += 1) {
+            const u = chunk[idx];
+            const bSnap = blockSnaps[idx];
+            if (!bSnap.exists()) continue;
+
+            const existing = bSnap.data();
+            const ownerId = String(existing.ownerId || u.ownerId);
+            const ownerName = String(existing.ownerName || u.ownerName || 'Игрок');
+            const prevOnPlot = Boolean(existing.onPlot);
+            let newAccuracyBonus = Number(existing.accuracyBonus ?? 0);
+            let newlyLanded = false;
+
+            if (!prevOnPlot && u.onPlot) {
+              newlyLanded = true;
+              const accPts = Math.max(0, Math.min(500, Math.round(Number(u.accuracyBonus ?? 0))));
+              newAccuracyBonus = accPts;
+              const totalBlockReward = 25 + accPts;
+              teamDelta += totalBlockReward;
+              const rec = ownerDeltas[ownerId] ?? {
+                name: ownerName,
+                scoreDelta: 0,
+                plotCount: 0,
+                accCount: 0,
+              };
+              rec.scoreDelta += totalBlockReward;
+              rec.plotCount += 1;
+              if (accPts > 0) rec.accCount += 1;
+              ownerDeltas[ownerId] = rec;
+
+              pendingScoreLogs.push({
+                id: `log-${Date.now().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+                playerId: ownerId,
+                playerName: ownerName,
+                delta: accPts > 0 ? accPts : 25,
+                reason: accPts > 0 ? 'Точное попадание в чертёж!' : 'Блок закреплён на площадке',
+                category: accPts > 0 ? 'accuracy' : 'blueprint',
+              });
+            }
+
+            pendingBlockWrites.push({
+              ref: blockRefs[idx],
+              id: u.id,
+              data: {
+                position: u.position,
+                quaternion: u.quaternion,
+                velocity: u.settled ? null : (u.velocity ?? null),
+                settled: Boolean(u.settled),
+                onPlot: Boolean(u.onPlot),
+                isFoundation: Boolean(u.isFoundation),
+                magnetLinks: (u.magnetLinks ?? []).slice(0, 12),
+                blueprintSlotId: u.blueprintSlotId ?? (existing.blueprintSlotId ? String(existing.blueprintSlotId) : null),
+                accuracyBonus: newlyLanded ? newAccuracyBonus : Number(existing.accuracyBonus ?? 0),
+                updatedAt: serverTimestamp(),
+              },
+            });
+          }
+
+          if (pendingBlockWrites.length === 0) return [] as string[];
+
+          // Read all affected member docs BEFORE executing any writes
+          const ownerIds = Object.keys(ownerDeltas);
+          const memberRefs = ownerIds.map((oid) => doc(db, 'teams', teamId, 'members', oid));
+          const memberSnaps = await Promise.all(memberRefs.map((ref) => tx.get(ref)));
+
+          for (const w of pendingBlockWrites) {
+            tx.update(w.ref, w.data);
+          }
+
+          for (const sl of pendingScoreLogs) {
+            tx.set(doc(db, 'teams', teamId, 'scoreLogs', sl.id), {
+              id: sl.id,
+              teamId,
+              playerId: sl.playerId,
+              playerName: sanitizeText(sl.playerName, 24) || 'Игрок',
+              delta: Math.max(-5000, Math.min(5000, Math.round(sl.delta))),
+              reason: sl.reason,
+              category: sl.category,
+              createdAt: serverTimestamp(),
+            });
+          }
+
+          if (teamDelta > 0) {
+            const nextScore = Number(teamSnap.data().score ?? 0) + teamDelta;
+            tx.update(teamRef, {
+              score: nextScore,
+              level: 1 + Math.floor(nextScore / 250),
+              updatedAt: serverTimestamp(),
+            });
+
+            for (let mIdx = 0; mIdx < ownerIds.length; mIdx += 1) {
+              const ownerId = ownerIds[mIdx];
+              const delta = ownerDeltas[ownerId];
+              const mSnap = memberSnaps[mIdx];
+              if (mSnap.exists()) {
+                const mData = mSnap.data();
+                tx.update(memberRefs[mIdx], {
+                  blocksOnPlot: Number(mData.blocksOnPlot ?? 0) + delta.plotCount,
+                  accuracyHits: Number(mData.accuracyHits ?? 0) + delta.accCount,
+                  score: Number(mData.score ?? 0) + delta.scoreDelta,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+              if (ownerId === p.id && userSnap.exists()) {
+                const cappedGain = Math.min(500, delta.scoreDelta);
+                const curUserPts = Number(userSnap.data().points ?? p.points);
+                const curUserXp = Number(userSnap.data().xp ?? p.xp);
+                tx.update(userRef, {
+                  points: curUserPts + cappedGain,
+                  xp: curUserXp + cappedGain,
+                  updatedAt: serverTimestamp(),
+                });
+                tx.update(pubRef, {
+                  points: curUserPts + cappedGain,
+                  updatedAt: serverTimestamp(),
+                });
+              }
+            }
+          }
+
+          return pendingBlockWrites.map((w) => w.id);
+        });
+        confirmedIds.push(...chunkConfirmed);
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `teams/${teamId}/blocks`);
       }
-    },
-    [city.teams],
-  );
+    }
+
+    return confirmedIds;
+  }, []);
 
   const reclaimFallenBlock = useCallback(
     async (teamId: string, blockId: string) => {
@@ -2138,8 +2663,10 @@ export function useCitySync({
         await delBatch.commit();
       }
 
+      const nextProjectId = `proj-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
       const batch = writeBatch(db);
       batch.update(doc(db, 'teams', teamId), {
+        projectId: nextProjectId,
         score: 0,
         level: 1,
         completedHouse: false,
@@ -2221,13 +2748,13 @@ export function useCitySync({
   const deleteTeam = useCallback(
     async (teamId: string): Promise<void> => {
       const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === teamId);
+      const team = (cityRef.current?.teams ?? city.teams).find((t) => t.id === teamId);
       if (!p || !team) throw new Error('Команда не найдена.');
       if (team.captainId !== p.id) {
         throw new Error('Только капитан может удалить команду.');
       }
 
-      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs', 'customBlueprints'] as const;
+      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs', 'customBlueprints', 'presence'] as const;
       const refsToDelete = [];
       for (const sub of subNames) {
         const snap = await getDocs(collection(db, 'teams', teamId, sub));
@@ -2255,7 +2782,23 @@ export function useCitySync({
 
       try {
         await finalBatch.commit();
-        setRawTeams((prev) => prev.filter((t) => t.id !== teamId));
+        setQueryTeams((prev) => prev.filter((t) => t.id !== teamId));
+        setCaptainTeamsById((prev) => {
+          const next = { ...prev };
+          delete next[teamId];
+          return next;
+        });
+        setExtraTeamsById((prev) => {
+          const next = { ...prev };
+          delete next[teamId];
+          return next;
+        });
+        setMyMemberTeamIds((prev) => prev.filter((id) => id !== teamId));
+        setPresenceByTeam((prev) => {
+          const next = { ...prev };
+          delete next[teamId];
+          return next;
+        });
         setMembersByTeam((prev) => {
           const next = { ...prev };
           delete next[teamId];
@@ -2815,6 +3358,7 @@ export function useCitySync({
     authError,
     setAuthError,
     connected: authReady && Boolean(authUser) && Boolean(profile),
+    connectionState,
     teamsHydrated,
     resolveExistingTeamId,
     city,
@@ -2839,6 +3383,7 @@ export function useCitySync({
     addSlingshotSlot,
     sendTeamInvite,
     respondToInvite,
+    publishTeamPresence,
     setBuildMode,
     setBlueprintId,
     saveCustomBlueprint,

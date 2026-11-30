@@ -678,6 +678,17 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
           const captainMember = selectedTeam.members.find(
             (m) => m.id === selectedTeam.captainId || m.role === 'captain',
           );
+          const getMemberDotClass = (memberId: string, fallbackOnline: boolean) => {
+            const pr = selectedTeam.presence?.find((p) => p.uid === memberId);
+            const st = pr?.status ?? (fallbackOnline ? 'in_game' : 'offline');
+            if (st === 'in_game') return 'bg-[#22C55E]';
+            if (st === 'connecting') return 'bg-amber-400';
+            return 'bg-slate-400';
+          };
+          const onlineCount = selectedTeam.members.filter((m) => {
+            const pr = selectedTeam.presence?.find((p) => p.uid === m.id);
+            return pr ? pr.status === 'in_game' : m.online;
+          }).length;
           return (
             <div className="max-w-2xl w-full bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-4 shadow-[0_6px_0_rgba(117,72,232,0.22)] space-y-2.5 pointer-events-auto">
               <div className="flex flex-wrap items-center justify-between gap-3">
@@ -696,7 +707,8 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
                       )}
                     </div>
                     <div className="text-xs font-semibold text-slate-600 tabular-nums">
-                      Участок #{selectedTeam.plotIndex + 1} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · Ур. {selectedTeam.level}
+                      Участок #{selectedTeam.plotIndex + 1} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · В сети: {onlineCount}/{selectedTeam.members.length}
+                      {selectedTeam.projectId ? ` · ${selectedTeam.projectId}` : ''}
                     </div>
                   </div>
                 </div>
@@ -753,17 +765,31 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
 
               <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-[#7548E8]/10 text-[11px]">
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FFB83D]/30 text-[#7C4700] font-black">
+                  {captainMember && (
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${getMemberDotClass(
+                        captainMember.id,
+                        captainMember.online,
+                      )}`}
+                    />
+                  )}
                   <Crown className="w-3 h-3" />
                   <span>Капитан: {captainMember?.name ?? '—'}</span>
                 </span>
                 {selectedTeam.members
                   .filter((m) => m.id !== selectedTeam.captainId && m.role !== 'captain')
-                  .slice(0, 4)
+                  .slice(0, 6)
                   .map((m) => (
                     <span
                       key={m.id}
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/80 text-slate-700 font-bold"
                     >
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full ${getMemberDotClass(
+                          m.id,
+                          m.online,
+                        )}`}
+                      />
                       {m.role === 'helper' && <Shield className="w-3 h-3 text-[#0E7490]" />}
                       <span>{m.name}</span>
                     </span>

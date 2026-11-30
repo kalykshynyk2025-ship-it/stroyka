@@ -343,7 +343,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               Чертёж: <span className="font-bold text-[#7548E8]">{bpDef.name}</span>
                             </div>
                             <div>
-                              Рогаток занято: {t.members.length}/{t.slingshotSlots.length} · Участок #{t.plotIndex + 1}
+                              Рогаток занято: {t.members.length}/{t.slingshotSlots.length} · В сети:{' '}
+                              {
+                                t.members.filter((m) => {
+                                  const pr = t.presence?.find((p) => p.uid === m.id);
+                                  return pr ? pr.status === 'in_game' : m.online;
+                                }).length
+                              }{' '}
+                              · Участок #{t.plotIndex + 1}
                             </div>
                             <div>
                               Блоков: {t.blocks.filter((b) => b.onPlot).length} · Очков: {t.score}
@@ -351,6 +358,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             <div>
                               Режим: {t.buildMode === 'turn_based' ? 'По очереди' : 'Свободный'} ·{' '}
                               {t.openJoin ? 'Открытая' : 'По заявке'}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-400 truncate">
+                              ID команды: {t.id}
+                              {t.projectId ? ` · Проект: ${t.projectId}` : ''}
                             </div>
                           </div>
                         </div>
@@ -552,6 +563,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     <p className="text-xs font-semibold text-slate-600 tabular-nums mt-0.5">
                       Участок #{myTeam.plotIndex + 1} · Очков команды: {myTeam.score} · Рогаток: {myTeam.slingshotSlots.length}
                     </p>
+                    <p className="text-[10px] font-mono text-slate-400 mt-0.5">
+                      Команда: {myTeam.id}
+                      {myTeam.projectId ? ` · Проект: ${myTeam.projectId}` : ''}
+                    </p>
                   </div>
 
                   <div className="flex items-center gap-2">
@@ -703,6 +718,27 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     const slot = myTeam.slingshotSlots.find((s) => s.id === m.slingshotSlotId);
                     const memberIsCaptain = m.role === 'captain' || m.id === myTeam.captainId;
                     const memberIsHelper = !memberIsCaptain && m.role === 'helper';
+                    const livePresence = myTeam.presence?.find((p) => p.uid === m.id);
+                    const liveStatus =
+                      livePresence?.status ?? (m.online ? 'in_game' : 'offline');
+                    const statusLabel =
+                      liveStatus === 'in_game'
+                        ? 'В игре'
+                        : liveStatus === 'connecting'
+                          ? 'Подключается'
+                          : 'Не в сети';
+                    const statusClass =
+                      liveStatus === 'in_game'
+                        ? 'bg-[#B7F542]/45 text-[#14532D]'
+                        : liveStatus === 'connecting'
+                          ? 'bg-amber-100 text-amber-800'
+                          : 'bg-slate-100 text-slate-500';
+                    const dotClass =
+                      liveStatus === 'in_game'
+                        ? 'bg-[#22C55E]'
+                        : liveStatus === 'connecting'
+                          ? 'bg-amber-400'
+                          : 'bg-slate-400';
                     return (
                       <div
                         key={m.id}
@@ -732,9 +768,16 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                                   УЧАСТНИК
                                 </span>
                               )}
+                              <span
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full font-display font-extrabold text-[10px] ${statusClass}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${dotClass}`} />
+                                <span>{statusLabel}</span>
+                              </span>
                             </div>
                             <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
                               {slot?.label ?? 'Рогатка'} · {m.score} б. · {m.blocksLaunched} бросков · {m.accuracyHits} точных
+                              {livePresence?.lastAction ? ` · ${livePresence.lastAction}` : ''}
                             </div>
                           </div>
                         </div>
