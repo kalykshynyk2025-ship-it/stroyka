@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
@@ -84,6 +84,9 @@ interface HomeScreenProps {
   onRespondInvite: (invite: TeamInvite, accept: boolean) => Promise<void>;
   onPlaySlingshot: () => void;
   onQuickSandbox: () => void;
+  arenaBusy?: boolean;
+  appError?: string;
+  onClearAppError?: () => void;
   onOpenTeams: (tab: 'teams' | 'create' | 'manage' | 'leaderboard') => void;
   onOpenCityMap: () => void;
   authEmailHint?: string;
@@ -123,6 +126,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onRespondInvite,
   onPlaySlingshot,
   onQuickSandbox,
+  arenaBusy = false,
+  appError = '',
+  onClearAppError,
   onOpenTeams,
   onOpenCityMap,
   authEmailHint = '',
@@ -131,6 +137,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [modal, setModal] = useState<ModalKind>(null);
   const [authTab, setAuthTab] = useState<'register' | 'login' | 'reset'>('register');
   const [toastMsg, setToastMsg] = useState('');
+  const pendingActionRef = useRef<(() => void) | null>(null);
 
   // Auth form fields
   const [regName, setRegName] = useState('');
@@ -183,8 +190,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     };
   }, []);
 
+  useEffect(() => {
+    if (isAuthenticated && profile && pendingActionRef.current) {
+      const action = pendingActionRef.current;
+      pendingActionRef.current = null;
+      setModal(null);
+      action();
+    }
+  }, [isAuthenticated, profile]);
+
   const requireAuthThen = (action: () => void) => {
     if (!isAuthenticated || !profile) {
+      pendingActionRef.current = action;
       onClearAuthError();
       setModal('auth');
       return;
@@ -453,21 +470,40 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       {/* CENTER HERO ACTION CLUSTER */}
       <main className="relative z-10 flex-1 flex flex-col justify-end items-center px-4 pb-3 pt-28 sm:pt-36 pointer-events-none">
         <div className="w-full max-w-[980px] flex flex-col items-center gap-3.5 pointer-events-auto">
+          {appError && (
+            <div className="w-full max-w-[540px] px-4 py-2.5 rounded-2xl bg-rose-100 border-2 border-rose-300 text-rose-900 text-xs sm:text-sm font-bold flex items-center justify-between gap-3 shadow-lg">
+              <span>{appError}</span>
+              {onClearAppError && (
+                <button
+                  type="button"
+                  onClick={onClearAppError}
+                  className="p-1 rounded-lg hover:bg-rose-200/70 cursor-pointer shrink-0"
+                  aria-label="Закрыть сообщение"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
+            </div>
+          )}
+
           <button
+            type="button"
+            disabled={arenaBusy}
             onClick={() => {
               soundEngine.playPlace(false);
               requireAuthThen(onPlaySlingshot);
             }}
-            className="animate-play-pulse w-full max-w-[340px] sm:max-w-[380px] py-4 sm:py-4.5 px-8 rounded-3xl bg-gradient-to-b from-[#CAFA66] to-[#B7F542] border-2 border-white/90 shadow-[0_7px_0_#7EB81B,0_14px_28px_rgba(30,16,66,0.28)] flex items-center justify-center gap-3.5 cursor-pointer transition-all"
+            className="animate-play-pulse w-full max-w-[340px] sm:max-w-[380px] py-4 sm:py-4.5 px-8 rounded-3xl bg-gradient-to-b from-[#CAFA66] to-[#B7F542] border-2 border-white/90 shadow-[0_7px_0_#7EB81B,0_14px_28px_rgba(30,16,66,0.28)] flex items-center justify-center gap-3.5 cursor-pointer transition-all disabled:opacity-80 disabled:cursor-wait"
           >
             <Icon3DPlay />
             <span className="font-display text-2xl sm:text-3xl font-black tracking-wide text-[#7548E8]">
-              ИГРАТЬ
+              {arenaBusy ? 'ЗАГРУЗКА...' : 'ИГРАТЬ'}
             </span>
           </button>
 
           <div className="w-full grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3.5">
             <button
+              type="button"
               onClick={() => {
                 soundEngine.playPlace(false);
                 requireAuthThen(() => onOpenTeams('create'));
@@ -481,6 +517,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={() => {
                 soundEngine.playPlace(false);
                 requireAuthThen(() => onOpenTeams('teams'));
@@ -494,11 +531,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
 
             <button
+              type="button"
+              disabled={arenaBusy}
               onClick={() => {
                 soundEngine.playPlace(true);
                 requireAuthThen(onQuickSandbox);
               }}
-              className="rounded-2xl bg-gradient-to-b from-[#66D8E6] to-[#48C9D8] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#208C9B,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer"
+              className="rounded-2xl bg-gradient-to-b from-[#66D8E6] to-[#48C9D8] border-2 border-white/85 px-3.5 py-3 shadow-[0_5px_0_#208C9B,0_10px_20px_rgba(30,16,66,0.18)] hover:scale-[1.03] active:translate-y-[3px] transition-all flex items-center gap-2.5 cursor-pointer disabled:opacity-75 disabled:cursor-wait"
             >
               <Icon3DSandbox />
               <span className="font-display text-xs sm:text-sm font-extrabold text-[#161038] text-left leading-tight">
@@ -666,7 +705,10 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
               {!needsProfileSetup && (
                 <button
                   type="button"
-                  onClick={() => setModal(null)}
+                  onClick={() => {
+                    pendingActionRef.current = null;
+                    setModal(null);
+                  }}
                   className="w-9 h-9 rounded-xl bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />

@@ -87,6 +87,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [blueprintId, setBlueprintId] = useState('cottage');
   const [buildMode, setBuildMode] = useState<BuildMode>('free');
   const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [kickConfirm, setKickConfirm] = useState<{
     playerId: string;
     name: string;
@@ -99,23 +101,41 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const sortedTeams = [...city.teams].sort((a, b) => b.score - a.score);
 
   const showNotice = (msg: string) => {
+    setErrorMsg('');
     setStatusMsg(msg);
     window.setTimeout(() => setStatusMsg(''), 2800);
   };
 
   const handleCreateSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!teamName.trim()) return;
-    const newId = await onCreateTeam({
-      name: teamName.trim(),
-      emblem,
-      color,
-      openJoin,
-      blueprintId,
-      buildMode,
-    });
-    setTab('manage');
-    onEnterArena(newId);
+    const trimmed = teamName.trim();
+    if (trimmed.length < 2) {
+      setErrorMsg('Название команды должно содержать минимум 2 символа.');
+      return;
+    }
+    if (submitting) return;
+    setErrorMsg('');
+    setSubmitting(true);
+    try {
+      const newId = await onCreateTeam({
+        name: trimmed,
+        emblem,
+        color,
+        openJoin,
+        blueprintId,
+        buildMode,
+      });
+      setTab('manage');
+      onEnterArena(newId);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? `Не удалось создать команду: ${err.message}`
+          : 'Не удалось создать команду. Проверьте подключение и права Firestore.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const availableExtraSlots = myTeam
@@ -170,6 +190,11 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
       {statusMsg && (
         <div className="max-w-[1160px] w-full mx-auto mb-3 px-4 py-2.5 rounded-2xl bg-[#7548E8] text-white font-display font-bold text-xs text-center shadow">
           {statusMsg}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="max-w-[1160px] w-full mx-auto mb-3 px-4 py-2.5 rounded-2xl bg-rose-100 border border-rose-300 text-rose-800 font-display font-bold text-xs text-center shadow">
+          {errorMsg}
         </div>
       )}
 
@@ -279,13 +304,28 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             </button>
                           ) : (
                             <button
+                              type="button"
                               onClick={async () => {
-                                const msg = await onRequestJoin(t.id);
-                                if (typeof msg === 'string') showNotice(msg);
-                                else if (!t.openJoin) showNotice('Заявка отправлена капитану команды!');
+                                if (submitting) return;
+                                setErrorMsg('');
+                                setSubmitting(true);
+                                try {
+                                  const msg = await onRequestJoin(t.id);
+                                  if (typeof msg === 'string') showNotice(msg);
+                                  else if (t.openJoin) showNotice(`Вы вступили в команду «${t.name}»!`);
+                                  else showNotice('Заявка отправлена капитану команды!');
+                                } catch (err) {
+                                  setErrorMsg(
+                                    err instanceof Error && err.message
+                                      ? err.message
+                                      : 'Не удалось обработать запрос на вступление.',
+                                  );
+                                } finally {
+                                  setSubmitting(false);
+                                }
                               }}
-                              disabled={requested}
-                              className={`flex-1 py-2.5 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                              disabled={requested || submitting}
+                              className={`flex-1 py-2.5 rounded-xl font-display font-extrabold text-xs cursor-pointer disabled:opacity-60 ${
                                 requested
                                   ? 'bg-slate-200 text-slate-500'
                                   : 'bg-[#7548E8] text-white shadow-[0_3px_0_#4C24B5]'
@@ -324,9 +364,10 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   type="text"
                   value={teamName}
                   onChange={(e) => setTeamName(e.target.value)}
+                  minLength={2}
                   maxLength={32}
                   required
-                  className="w-full px-4 py-3 rounded-2xl bg-white border-2 border-[#7548E8]/25 font-bold text-sm focus:outline-none focus:border-[#7548E8]"
+                  className="w-full px-4 py-3 rounded-2xl bg-white border-2 border-[#7548E8]/25 font-bold text-base sm:text-sm focus:outline-none focus:border-[#7548E8]"
                 />
               </div>
 
@@ -415,10 +456,13 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
 
               <button
                 type="submit"
-                className="w-full py-3.5 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-base shadow-[0_5px_0_#C97C10] flex items-center justify-center gap-2 cursor-pointer"
+                disabled={submitting}
+                className="w-full py-3.5 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-base shadow-[0_5px_0_#C97C10] flex items-center justify-center gap-2 cursor-pointer disabled:opacity-70 disabled:cursor-wait"
               >
                 <Plus className="w-5 h-5" />
-                <span>Создать команду (4 рогатки по углам)</span>
+                <span>
+                  {submitting ? 'Создаём команду и участок...' : 'Создать команду (4 рогатки по углам)'}
+                </span>
               </button>
             </form>
           )}
@@ -537,11 +581,22 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                       {availableExtraSlots.slice(0, 8).map((cand) => (
                         <button
                           key={cand.id}
+                          type="button"
+                          disabled={submitting}
                           onClick={async () => {
-                            await onAddSlingshotSlot(myTeam.id, cand);
-                            showNotice(`Добавлена рогатка: ${cand.label}`);
+                            if (submitting) return;
+                            setSubmitting(true);
+                            setErrorMsg('');
+                            try {
+                              await onAddSlingshotSlot(myTeam.id, cand);
+                              showNotice(`Добавлена рогатка: ${cand.label}`);
+                            } catch {
+                              setErrorMsg('Не удалось добавить дополнительную рогатку.');
+                            } finally {
+                              setSubmitting(false);
+                            }
                           }}
-                          className="px-3 py-1.5 rounded-xl bg-[#B7F542]/70 hover:bg-[#B7F542] text-[#2E1065] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer"
+                          className="px-3 py-1.5 rounded-xl bg-[#B7F542]/70 hover:bg-[#B7F542] text-[#2E1065] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer disabled:opacity-60"
                         >
                           <Plus className="w-3.5 h-3.5 text-[#7548E8]" />
                           <span>{cand.label}</span>
@@ -575,14 +630,39 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                         {canAccept && (
                           <div className="flex gap-1.5">
                             <button
-                              onClick={() => onAcceptRequest(myTeam.id, req.playerId)}
-                              className="p-1.5 rounded-lg bg-[#B7F542] text-[#7548E8] cursor-pointer"
+                              type="button"
+                              disabled={submitting}
+                              onClick={async () => {
+                                setSubmitting(true);
+                                setErrorMsg('');
+                                try {
+                                  await onAcceptRequest(myTeam.id, req.playerId);
+                                  showNotice(`Игрок ${req.playerName} принят в команду!`);
+                                } catch {
+                                  setErrorMsg('Не удалось принять заявку. Проверьте свободные рогатки.');
+                                } finally {
+                                  setSubmitting(false);
+                                }
+                              }}
+                              className="p-1.5 rounded-lg bg-[#B7F542] text-[#7548E8] cursor-pointer disabled:opacity-60"
                             >
                               <Check className="w-4 h-4" />
                             </button>
                             <button
-                              onClick={() => onRejectRequest(myTeam.id, req.playerId)}
-                              className="p-1.5 rounded-lg bg-rose-100 text-[#D95B4D] cursor-pointer"
+                              type="button"
+                              disabled={submitting}
+                              onClick={async () => {
+                                setSubmitting(true);
+                                setErrorMsg('');
+                                try {
+                                  await onRejectRequest(myTeam.id, req.playerId);
+                                } catch {
+                                  setErrorMsg('Не удалось отклонить заявку.');
+                                } finally {
+                                  setSubmitting(false);
+                                }
+                              }}
+                              className="p-1.5 rounded-lg bg-rose-100 text-[#D95B4D] cursor-pointer disabled:opacity-60"
                             >
                               <X className="w-4 h-4" />
                             </button>
@@ -620,11 +700,20 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                               </div>
                             </div>
                             <button
-                              disabled={!freeSlot}
+                              type="button"
+                              disabled={!freeSlot || submitting}
                               onClick={async () => {
                                 if (!freeSlot) return;
-                                await onInvitePlayer(myTeam.id, op, freeSlot.id);
-                                showNotice(`Приглашение отправлено: ${op.displayName}`);
+                                setSubmitting(true);
+                                setErrorMsg('');
+                                try {
+                                  await onInvitePlayer(myTeam.id, op, freeSlot.id);
+                                  showNotice(`Приглашение отправлено: ${op.displayName}`);
+                                } catch {
+                                  setErrorMsg('Не удалось отправить приглашение.');
+                                } finally {
+                                  setSubmitting(false);
+                                }
                               }}
                               className="px-2.5 py-1 rounded-lg bg-[#7548E8] disabled:bg-slate-300 text-white font-display font-extrabold text-[11px] flex items-center gap-1 cursor-pointer shrink-0"
                             >

@@ -55,6 +55,8 @@ export default function App() {
     'teams' | 'create' | 'manage' | 'leaderboard'
   >('teams');
   const [activeArenaTeamId, setActiveArenaTeamId] = useState<string | null>(null);
+  const [arenaBusy, setArenaBusy] = useState<boolean>(false);
+  const [appError, setAppError] = useState<string>('');
 
   const remoteHandlersRef = useRef<{
     onRemoteLaunch: (teamId: string, block: PlacedBlock3D) => void;
@@ -98,50 +100,72 @@ export default function App() {
   }, [citySync.city.teams, profile]);
 
   const handlePlaySlingshot = async () => {
-    if (!profile) return;
-    if (myTeam) {
-      setActiveArenaTeamId(myTeam.id);
+    if (!profile || arenaBusy) return;
+    setAppError('');
+    setArenaBusy(true);
+    try {
+      if (myTeam) {
+        setActiveArenaTeamId(myTeam.id);
+        setScreen('arena');
+        return;
+      }
+      const openTeam = citySync.city.teams.find(
+        (t) => t.openJoin && t.slingshotSlots.some((s) => !s.playerId),
+      );
+      if (openTeam) {
+        const joinNote = await citySync.requestJoinTeam(openTeam.id);
+        if (!joinNote) {
+          setActiveArenaTeamId(openTeam.id);
+          setScreen('arena');
+          return;
+        }
+      }
+      const createdId = await citySync.createTeam({
+        name: `Участок ${profile.name}`.slice(0, 32),
+        emblem: 'home',
+        color: profile.color,
+        openJoin: true,
+        blueprintId: 'cottage',
+        buildMode: 'free',
+      });
+      setActiveArenaTeamId(createdId);
       setScreen('arena');
-      return;
+    } catch (err) {
+      setAppError(
+        err instanceof Error && err.message
+          ? 'Не удалось открыть площадку: проверьте подключение и права Firestore.'
+          : 'Не удалось запустить игру. Попробуйте снова.',
+      );
+    } finally {
+      setArenaBusy(false);
     }
-    const openTeam = citySync.city.teams.find(
-      (t) => t.openJoin && t.slingshotSlots.some((s) => !s.playerId),
-    );
-    if (openTeam) {
-      await citySync.requestJoinTeam(openTeam.id);
-      setActiveArenaTeamId(openTeam.id);
-      setScreen('arena');
-      return;
-    }
-    const createdId = await citySync.createTeam({
-      name: `Участок ${profile.name}`.slice(0, 32),
-      emblem: 'home',
-      color: profile.color,
-      openJoin: true,
-      blueprintId: 'cottage',
-      buildMode: 'free',
-    });
-    setActiveArenaTeamId(createdId);
-    setScreen('arena');
   };
 
   const handleQuickSandbox = async () => {
-    if (!profile) return;
-    if (myTeam) {
-      setActiveArenaTeamId(myTeam.id);
+    if (!profile || arenaBusy) return;
+    setAppError('');
+    setArenaBusy(true);
+    try {
+      if (myTeam) {
+        setActiveArenaTeamId(myTeam.id);
+        setScreen('arena');
+        return;
+      }
+      const createdId = await citySync.createTeam({
+        name: `Участок ${profile.name}`.slice(0, 32),
+        emblem: 'tower',
+        color: profile.color,
+        openJoin: true,
+        blueprintId: 'free',
+        buildMode: 'free',
+      });
+      setActiveArenaTeamId(createdId);
       setScreen('arena');
-      return;
+    } catch {
+      setAppError('Не удалось создать свободную площадку. Попробуйте снова.');
+    } finally {
+      setArenaBusy(false);
     }
-    const createdId = await citySync.createTeam({
-      name: `Участок ${profile.name}`.slice(0, 32),
-      emblem: 'tower',
-      color: profile.color,
-      openJoin: true,
-      blueprintId: 'free',
-      buildMode: 'free',
-    });
-    setActiveArenaTeamId(createdId);
-    setScreen('arena');
   };
 
   const arenaTeam = useMemo(() => {
@@ -158,7 +182,26 @@ export default function App() {
 
   let content: React.ReactNode;
 
-  if (profile && screen === 'arena' && arenaTeam) {
+  if (profile && screen === 'arena' && !arenaTeam) {
+    content = (
+      <div className="min-h-screen w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
+        <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
+          <h2 className="font-display text-xl font-black text-[#2E1065]">
+            Загружаем стройплощадку...
+          </h2>
+          <p className="text-sm text-slate-700">
+            Синхронизируем участок команды и 3D-рогатку с сервером.
+          </p>
+          <button
+            onClick={() => setScreen('menu')}
+            className="px-6 py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+          >
+            Вернуться в меню
+          </button>
+        </div>
+      </div>
+    );
+  } else if (profile && screen === 'arena' && arenaTeam) {
     const isSpectating = !arenaTeam.members.some((m) => m.id === profile.id);
     content = (
       <SlingshotArena3D
@@ -268,6 +311,9 @@ export default function App() {
         onRespondInvite={citySync.respondToInvite}
         onPlaySlingshot={() => void handlePlaySlingshot()}
         onQuickSandbox={() => void handleQuickSandbox()}
+        arenaBusy={arenaBusy}
+        appError={appError}
+        onClearAppError={() => setAppError('')}
         onOpenTeams={(tab) => {
           setTeamHubTab(tab);
           setScreen('teams');

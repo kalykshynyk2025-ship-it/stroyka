@@ -35,6 +35,7 @@ import {
 } from '../../shared/blueprints.ts';
 import {
   BUILDING_ELEMENTS,
+  createDefaultSlingshotSlots,
   DYNAMITE_DEF,
   ELEMENT_MAP,
   evaluateHouseMilestones,
@@ -196,7 +197,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const myMember = team.members.find((m) => m.id === player.id);
   const mySlingshotSlot = useMemo(() => {
     const assigned = team.slingshotSlots.find((s) => s.playerId === player.id);
-    return assigned ?? team.slingshotSlots[0];
+    return assigned ?? team.slingshotSlots[0] ?? createDefaultSlingshotSlots()[0];
   }, [team.slingshotSlots, player.id]);
 
   const myBasis = useMemo(() => computeSlotBasis(mySlingshotSlot), [mySlingshotSlot]);
@@ -764,7 +765,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     );
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-    renderer.setSize(container.clientWidth, container.clientHeight);
+    const initW = Math.max(1, container.clientWidth);
+    const initH = Math.max(1, container.clientHeight);
+    renderer.setSize(initW, initH);
     container.appendChild(renderer.domElement);
 
     const onContextLost = (e: Event) => {
@@ -783,7 +786,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     scene.environment = envTex;
     pmrem.dispose();
 
-    const aspect = container.clientWidth / Math.max(1, container.clientHeight);
+    const aspect = initW / initH;
     const camera = new THREE.PerspectiveCamera(
       getResponsiveFov(aspect),
       aspect,
@@ -1025,13 +1028,20 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     const onResize = () => {
       if (!container) return;
-      const asp = container.clientWidth / Math.max(1, container.clientHeight);
+      const w = Math.max(1, container.clientWidth);
+      const h = Math.max(1, container.clientHeight);
+      const asp = w / h;
       camera.fov = getResponsiveFov(asp);
       camera.aspect = asp;
       camera.updateProjectionMatrix();
-      renderer.setSize(container.clientWidth, container.clientHeight);
+      renderer.setSize(w, h);
     };
     window.addEventListener('resize', onResize);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(onResize);
+      resizeObserver.observe(container);
+    }
 
     const _upVec = new THREE.Vector3(0, 1, 0);
     const _fwdVec = new THREE.Vector3(0, 0, 1);
@@ -1494,6 +1504,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', onResize);
+      resizeObserver?.disconnect();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       bank.dispose();
       envTex.dispose();
@@ -1622,7 +1633,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       setCameraPreset('first_person');
     }
 
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore unsupported touch pointer capture
+    }
     aimStateRef.current.active = true;
     aimStateRef.current.startX = e.clientX;
     aimStateRef.current.startY = e.clientY;
@@ -1755,7 +1770,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
-        className={`absolute inset-0 z-0 game-canvas-surface ${
+        onPointerCancel={handlePointerUp}
+        className={`absolute inset-0 z-0 game-canvas-surface touch-none ${
           isDynamiteSelected ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
         }`}
       />

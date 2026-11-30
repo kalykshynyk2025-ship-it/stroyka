@@ -306,7 +306,7 @@ service cloud.firestore {
               'role', 'slingshotSlotId', 'score', 'updatedAt'
             ]))
             || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'score', 'role', 'updatedAt'
+              'score', 'role', 'blocksOnPlot', 'accuracyHits', 'updatedAt'
             ]))
           );
         allow delete: if isSignedIn() && isValidId(teamId) && isValidId(memberId)
@@ -387,7 +387,7 @@ service cloud.firestore {
         allow get: if isSignedIn() && isValidId(teamId) && isValidId(logId);
         allow list: if isSignedIn() && resource.data.teamId is string;
         allow create: if isSignedIn() && isValidId(teamId) && isValidId(logId)
-          && isTeamMember(teamId)
+          && existsAfter(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid))
           && isValidScoreLog(incoming())
           && incoming().id == logId
           && incoming().teamId == teamId
@@ -399,7 +399,7 @@ service cloud.firestore {
         allow get: if isSignedIn() && isValidId(teamId) && isValidId(msgId) && isTeamMember(teamId);
         allow list: if isSignedIn() && resource.data.teamId == teamId && resource.data.channel == 'team';
         allow create: if isSignedIn() && isValidId(teamId) && isValidId(msgId)
-          && isTeamMember(teamId)
+          && existsAfter(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid))
           && isValidChatMessage(incoming())
           && incoming().id == msgId
           && incoming().channel == 'team'
