@@ -47,6 +47,20 @@ export type PlotSide = 'south' | 'north' | 'west' | 'east';
 
 export type ThrowArc = 'low' | 'medium' | 'high';
 
+export type DynamiteMode = 'throw' | 'precision';
+
+export interface DynamiteLockState {
+  active: boolean;
+  mode: DynamiteMode;
+  actorId: string;
+  actorName: string;
+  targetBlockIds: string[];
+  targetPos: [number, number, number];
+  radius: number;
+  startedAtMs: number;
+  expiresAtMs: number;
+}
+
 export interface BuildingElementDef {
   id: ShapeId;
   name: string;
@@ -144,7 +158,8 @@ export interface ScoreLogEntry {
     | 'shop'
     | 'launch'
     | 'dynamite'
-    | 'election';
+    | 'election'
+    | 'project_reset';
   createdAt: number;
 }
 
@@ -249,6 +264,7 @@ export interface TeamData {
   slingshotSlots: SlingshotSlot[];
   timer: BuildTimer | null;
   election: CaptainElection | null;
+  dynamiteLock?: DynamiteLockState | null;
   members: TeamMember[];
   joinRequests: JoinRequest[];
   blocks: PlacedBlock3D[];

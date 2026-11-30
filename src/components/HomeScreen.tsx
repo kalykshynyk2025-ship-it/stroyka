@@ -15,6 +15,7 @@ import {
   RefreshCw,
   Settings,
   ShieldCheck,
+  Trash2,
   User,
   UserPlus,
   Volume2,
@@ -79,6 +80,8 @@ interface HomeScreenProps {
     color: string;
   }) => Promise<void>;
   onLogout: () => Promise<void>;
+  onDeleteAccount: (password?: string) => Promise<void>;
+  isPasswordAccount: boolean;
   onUpdateProfile: (next: Partial<Pick<PlayerProfile, 'name' | 'age' | 'avatarId' | 'color'>>) => Promise<void>;
   onInvitePlayer: (teamId: string, target: PublicPlayer, slotId: string) => Promise<void>;
   onRespondInvite: (invite: TeamInvite, accept: boolean) => Promise<void>;
@@ -121,6 +124,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   onLoginGoogle,
   onCompleteGoogleProfile,
   onLogout,
+  onDeleteAccount,
+  isPasswordAccount,
   onUpdateProfile,
   onInvitePlayer,
   onRespondInvite,
@@ -156,14 +161,26 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [resetSentMessage, setResetSentMessage] = useState('');
   const [verificationNotice, setVerificationNotice] = useState('');
 
-  // Profile edit state
+  // Profile edit & account deletion state
   const [editName, setEditName] = useState('');
   const [editAge, setEditAge] = useState('18');
+  const [deleteStepOpen, setDeleteStepOpen] = useState(false);
+  const [deleteConfirmPhrase, setDeleteConfirmPhrase] = useState('');
+  const [deletePassword, setDeletePassword] = useState('');
+  const [deleteError, setDeleteError] = useState('');
 
-  const [soundMuted, setSoundMuted] = useState<boolean>(false);
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => soundEngine.isMuted());
+  const [soundVolume, setSoundVolume] = useState<number>(() => Math.round(soundEngine.getVolume() * 100));
   const [musicOn, setMusicOn] = useState<boolean>(false);
   const [graphicsQuality, setGraphicsQuality] = useState<'high' | 'balanced'>('high');
   const [invitedUids, setInvitedUids] = useState<string[]>([]);
+
+  useEffect(() => {
+    return soundEngine.subscribe(() => {
+      setSoundMuted(soundEngine.isMuted());
+      setSoundVolume(Math.round(soundEngine.getVolume() * 100));
+    });
+  }, []);
 
   useEffect(() => {
     if (needsProfileSetup) {
@@ -1140,18 +1157,35 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto thin-scroll">
               {modal === 'settings' && (
                 <div className="space-y-3">
-                  <div className="bg-white/85 rounded-2xl p-4 flex items-center justify-between">
-                    <span className="font-display font-bold text-sm text-[#2E1065]">
-                      Звуковые эффекты физики
-                    </span>
-                    <button
-                      onClick={handleToggleSound}
-                      className={`px-4 py-1.5 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
-                        !soundMuted ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-slate-200 text-slate-600'
-                      }`}
-                    >
-                      {!soundMuted ? 'Вкл' : 'Выкл'}
-                    </button>
+                  <div className="bg-white/85 rounded-2xl p-4 space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className="font-display font-bold text-sm text-[#2E1065]">
+                        Звуковые эффекты физики
+                      </span>
+                      <button
+                        onClick={handleToggleSound}
+                        className={`px-4 py-1.5 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
+                          !soundMuted ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-slate-200 text-slate-600'
+                        }`}
+                      >
+                        {!soundMuted ? 'Вкл' : 'Выкл'}
+                      </button>
+                    </div>
+                    <label className="flex items-center justify-between gap-3 text-xs font-bold text-[#7548E8]">
+                      <span className="shrink-0">Громкость: {soundMuted ? '0%' : `${soundVolume}%`}</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={soundMuted ? 0 : soundVolume}
+                        onChange={(e) => {
+                          const v = Number(e.target.value);
+                          if (v > 0 && soundMuted) soundEngine.setMuted(false);
+                          soundEngine.setVolume(v / 100);
+                        }}
+                        className="w-40 sm:w-52 accent-[#7548E8] cursor-pointer"
+                      />
+                    </label>
                   </div>
                   <div className="bg-white/85 rounded-2xl p-4 flex items-center justify-between">
                     <span className="font-display font-bold text-sm text-[#2E1065]">
@@ -1337,6 +1371,110 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   >
                     Сохранить изменения
                   </button>
+
+                  {/* Self-Service Account & Personal Data Deletion */}
+                  <div className="pt-3 border-t border-[#7548E8]/20">
+                    {!deleteStepOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDeleteStepOpen(true);
+                          setDeleteConfirmPhrase('');
+                          setDeletePassword('');
+                          setDeleteError('');
+                        }}
+                        className="w-full py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-[#D95B4D] font-display font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Удалить аккаунт и данные</span>
+                      </button>
+                    ) : (
+                      <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between">
+                          <span className="font-display font-black text-xs text-[#9E2F23] flex items-center gap-1.5">
+                            <AlertTriangle className="w-4 h-4 shrink-0" />
+                            <span>Безвозвратное удаление аккаунта</span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteStepOpen(false)}
+                            className="text-[11px] font-bold text-slate-600 hover:underline cursor-pointer"
+                          >
+                            Отмена
+                          </button>
+                        </div>
+                        <p className="text-[11px] text-rose-950 leading-relaxed">
+                          Будут удалены ваш профиль, учётная запись авторизации, заявки, приглашения, сообщения в чатах и личные данные.
+                        </p>
+
+                        <div>
+                          <label className="block text-[11px] font-extrabold text-rose-950 mb-1">
+                            Введите слово <strong>УДАЛИТЬ</strong> для подтверждения:
+                          </label>
+                          <input
+                            type="text"
+                            value={deleteConfirmPhrase}
+                            onChange={(e) => setDeleteConfirmPhrase(e.target.value)}
+                            placeholder="УДАЛИТЬ"
+                            className="w-full px-3 py-2 rounded-xl bg-white border border-rose-300 font-bold text-base sm:text-xs"
+                          />
+                        </div>
+
+                        {isPasswordAccount && (
+                          <div>
+                            <label className="block text-[11px] font-extrabold text-rose-950 mb-1">
+                              Текущий пароль для повторной проверки:
+                            </label>
+                            <input
+                              type="password"
+                              autoComplete="current-password"
+                              value={deletePassword}
+                              onChange={(e) => setDeletePassword(e.target.value)}
+                              placeholder="Введите пароль"
+                              className="w-full px-3 py-2 rounded-xl bg-white border border-rose-300 font-bold text-base sm:text-xs"
+                            />
+                          </div>
+                        )}
+
+                        {deleteError && (
+                          <div className="p-2 rounded-xl bg-white border border-rose-300 text-[11px] font-bold text-rose-800">
+                            {deleteError}
+                          </div>
+                        )}
+
+                        <button
+                          type="button"
+                          disabled={
+                            authBusy ||
+                            deleteConfirmPhrase.trim().toUpperCase() !== 'УДАЛИТЬ' ||
+                            (isPasswordAccount && !deletePassword.trim())
+                          }
+                          onClick={async () => {
+                            setDeleteError('');
+                            try {
+                              await onDeleteAccount(isPasswordAccount ? deletePassword : undefined);
+                              setDeleteStepOpen(false);
+                              setModal(null);
+                              showToast('Ваш аккаунт и личные данные полностью удалены.');
+                            } catch (err) {
+                              setDeleteError(
+                                err instanceof Error && err.message
+                                  ? err.message
+                                  : 'Не удалось удалить аккаунт. Проверьте пароль или повторный вход через Google.',
+                              );
+                            }
+                          }}
+                          className="w-full min-h-[42px] py-2.5 rounded-xl bg-[#D95B4D] hover:bg-[#C24538] disabled:opacity-50 text-white font-display font-black text-xs cursor-pointer"
+                        >
+                          {authBusy
+                            ? 'Удаление...'
+                            : isPasswordAccount
+                              ? 'Удалить аккаунт навсегда'
+                              : 'Подтвердить через Google и удалить аккаунт'}
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 

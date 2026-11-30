@@ -74,7 +74,7 @@ service cloud.firestore {
 
     function isValidTeam(data) {
       return data.keys().hasAll(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'blueprintId', 'materials', 'slingshotSlots', 'likes', 'votes', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId', 'materials', 'slingshotSlots', 'timer', 'election', 'likes', 'votes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'name', 'emblem', 'color', 'captainId', 'openJoin', 'plotIndex', 'score', 'level', 'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId', 'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'likes', 'votes', 'createdAt', 'updatedAt'])
         && isValidId(data.id) && data.id.size() <= 64
         && data.name is string && data.name.size() >= 2 && data.name.size() <= 32
         && data.emblem is string && data.emblem.size() >= 1 && data.emblem.size() <= 24
@@ -92,6 +92,7 @@ service cloud.firestore {
         && data.slingshotSlots is list && data.slingshotSlots.size() >= 4 && data.slingshotSlots.size() <= 16 && data.slingshotSlots[0] is map
         && (!('timer' in data) || data.timer == null || data.timer is map)
         && (!('election' in data) || data.election == null || data.election is map)
+        && (!('dynamiteLock' in data) || data.dynamiteLock == null || data.dynamiteLock is map)
         && data.likes is list && data.likes.size() <= 500 && (data.likes.size() == 0 || data.likes[0] is string)
         && data.votes is list && data.votes.size() <= 500 && (data.votes.size() == 0 || data.votes[0] is string)
         && data.createdAt is timestamp
@@ -176,7 +177,7 @@ service cloud.firestore {
         && data.playerName is string && data.playerName.size() >= 1 && data.playerName.size() <= 24
         && data.delta is number && data.delta >= -5000 && data.delta <= 5000
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 120
-        && data.category in ['accuracy', 'blueprint', 'timer_bonus', 'timer_penalty', 'shop', 'launch', 'dynamite', 'election']
+        && data.category in ['accuracy', 'blueprint', 'timer_bonus', 'timer_penalty', 'shop', 'launch', 'dynamite', 'election', 'project_reset']
         && data.createdAt is timestamp;
     }
 
@@ -219,7 +220,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().points <= existing().points + 500
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // 2. Public Player Card (No PII)
@@ -237,7 +238,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarId', 'color', 'points', 'teamId', 'online', 'lastSeenAt', 'updatedAt']);
-      allow delete: if false;
+      allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
     }
 
     // 3. Teams & Subcollections
@@ -263,17 +264,17 @@ service cloud.firestore {
           (isTeamCaptain(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'name', 'emblem', 'color', 'captainId', 'openJoin', 'score', 'level',
             'completedHouse', 'buildMode', 'currentTurnPlayerId', 'blueprintId',
-            'materials', 'slingshotSlots', 'timer', 'election', 'updatedAt'
+            'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
           ]))
           || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
             'captainId', 'score', 'level', 'completedHouse', 'currentTurnPlayerId',
-            'materials', 'slingshotSlots', 'timer', 'election', 'updatedAt'
+            'materials', 'slingshotSlots', 'timer', 'election', 'dynamiteLock', 'updatedAt'
           ]))
           || (existsAfter(/databases/$(database)/documents/teams/$(teamId)/members/$(request.auth.uid))
             && incoming().diff(existing()).affectedKeys().hasOnly(['slingshotSlots', 'currentTurnPlayerId', 'updatedAt']))
           || incoming().diff(existing()).affectedKeys().hasOnly(['likes', 'votes', 'score', 'updatedAt'])
         );
-      allow delete: if isTeamCaptain(teamId);
+      allow delete: if isSignedIn() && isValidId(teamId) && isTeamCaptain(teamId);
 
       match /members/{memberId} {
         allow get: if isSignedIn() && isValidId(teamId) && isValidId(memberId);
@@ -303,7 +304,7 @@ service cloud.firestore {
               'name', 'avatarId', 'color', 'score', 'blocksLaunched', 'blocksOnPlot', 'accuracyHits', 'updatedAt'
             ]))
             || (isTeamCaptain(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
-              'role', 'slingshotSlotId', 'score', 'updatedAt'
+              'role', 'slingshotSlotId', 'score', 'blocksLaunched', 'blocksOnPlot', 'accuracyHits', 'updatedAt'
             ]))
             || (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
               'score', 'role', 'blocksOnPlot', 'accuracyHits', 'updatedAt'
@@ -354,7 +355,7 @@ service cloud.firestore {
           && existing().toUid == request.auth.uid
           && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
         allow delete: if isSignedIn() && isValidId(teamId) && isValidId(inviteId)
-          && (existing().fromUid == request.auth.uid || isTeamCaptain(teamId));
+          && (existing().fromUid == request.auth.uid || existing().toUid == request.auth.uid || isTeamCaptain(teamId));
       }
 
       match /blocks/{blockId} {
@@ -369,17 +370,21 @@ service cloud.firestore {
           && incoming().createdAt == request.time
           && incoming().updatedAt == request.time;
         allow update: if isSignedIn() && isValidId(teamId) && isValidId(blockId)
-          && isTeamMember(teamId)
           && isValidPlacedBlock(incoming())
           && incoming().id == existing().id
           && incoming().teamId == existing().teamId
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly([
-            'position', 'quaternion', 'velocity', 'settled', 'onPlot', 'isFoundation',
-            'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'updatedAt'
-          ]);
+          && (
+            (isTeamMember(teamId) && incoming().diff(existing()).affectedKeys().hasOnly([
+              'position', 'quaternion', 'velocity', 'settled', 'onPlot', 'isFoundation',
+              'magnetLinks', 'blueprintSlotId', 'accuracyBonus', 'updatedAt'
+            ]))
+            || (existing().ownerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly([
+              'ownerName', 'ownerColor', 'updatedAt'
+            ]))
+          );
         allow delete: if isSignedIn() && isValidId(teamId) && isValidId(blockId) && isTeamMember(teamId);
       }
 
@@ -392,7 +397,8 @@ service cloud.firestore {
           && incoming().id == logId
           && incoming().teamId == teamId
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(logId) && isTeamCaptain(teamId);
       }
 
       match /chat/{msgId} {
@@ -406,7 +412,9 @@ service cloud.firestore {
           && incoming().teamId == teamId
           && incoming().playerId == request.auth.uid
           && incoming().createdAt == request.time;
-        allow update, delete: if false;
+        allow update: if false;
+        allow delete: if isSignedIn() && isValidId(teamId) && isValidId(msgId)
+          && (existing().playerId == request.auth.uid || isTeamCaptain(teamId));
       }
     }
 
@@ -420,7 +428,8 @@ service cloud.firestore {
         && incoming().channel == 'city'
         && incoming().playerId == request.auth.uid
         && incoming().createdAt == request.time;
-      allow update, delete: if false;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(msgId) && existing().playerId == request.auth.uid;
     }
 
     // 5. Global City Meta

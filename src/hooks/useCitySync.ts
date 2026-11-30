@@ -2,8 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   browserLocalPersistence,
   createUserWithEmailAndPassword,
+  deleteUser,
+  EmailAuthProvider,
   getRedirectResult,
   onAuthStateChanged,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
   sendEmailVerification,
   sendPasswordResetEmail,
   setPersistence,
@@ -45,6 +49,8 @@ import type {
   CaptainElection,
   ChatMessage,
   CityState,
+  DynamiteLockState,
+  DynamiteMode,
   JoinRequest,
   MaterialStockKey,
   PlacedBlock3D,
@@ -102,6 +108,10 @@ export function mapAuthErrorMessage(err: unknown): string {
       return 'Вход через всплывающее окно не поддерживается в текущем браузере.';
     case 'auth/unauthorized-domain':
       return 'Домен сайта не добавлен в Firebase Auth (Authentication → Settings → Authorized domains).';
+    case 'auth/requires-recent-login':
+      return 'Для этого действия требуется повторно подтвердить вход в аккаунт.';
+    case 'auth/user-mismatch':
+      return 'Выбран другой Google-аккаунт. Войдите под тем же аккаунтом, который удаляете.';
     default:
       return err instanceof Error ? err.message : 'Ошибка авторизации';
   }
@@ -290,6 +300,7 @@ export function useCitySync({
               : createDefaultSlingshotSlots(),
             timer: (v.timer as BuildTimer | null) ?? null,
             election: (v.election as CaptainElection | null) ?? null,
+            dynamiteLock: (v.dynamiteLock as DynamiteLockState | null) ?? null,
             likes: Array.isArray(v.likes) ? v.likes.map(String) : [],
             votes: Array.isArray(v.votes) ? v.votes.map(String) : [],
             createdAt: tsToMs(v.createdAt),
@@ -1035,6 +1046,7 @@ export function useCitySync({
         slingshotSlots: slots,
         timer: null,
         election: null,
+        dynamiteLock: null,
         likes: [],
         votes: [],
         createdAt: serverTimestamp(),
@@ -1106,6 +1118,7 @@ export function useCitySync({
             slingshotSlots: slots,
             timer: null,
             election: null,
+            dynamiteLock: null,
             likes: [],
             votes: [],
             createdAt: nowMs,
@@ -1729,31 +1742,365 @@ export function useCitySync({
     [city.teams],
   );
 
-  // Dynamite: destroys ONLY ONE selected/hit block without destroying anything else
-  const detonateDynamite = useCallback(
-    async (teamId: string, blockId: string): Promise<boolean> => {
+  // Synchronized Dynamite Lock across all team players
+  const acquireDynamiteLock = useCallback(
+    async (
+      teamId: string,
+      params: {
+        mode: DynamiteMode;
+        targetBlockIds: string[];
+        targetPos: [number, number, number];
+        radius: number;
+        durationMs?: number;
+      },
+    ): Promise<boolean> => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team) return false;
+      const now = Date.now();
+      if (team.dynamiteLock?.active && team.dynamiteLock.expiresAtMs > now) {
+        return false;
+      }
+      const lockPayload: DynamiteLockState = {
+        active: true,
+        mode: params.mode,
+        actorId: p.id,
+        actorName: p.name,
+        targetBlockIds: params.targetBlockIds.slice(0, 64),
+        targetPos: params.targetPos,
+        radius: params.radius,
+        startedAtMs: now,
+        expiresAtMs: now + (params.durationMs ?? 2800),
+      };
+      try {
+        await updateDoc(doc(db, 'teams', teamId), {
+          dynamiteLock: lockPayload,
+          updatedAt: serverTimestamp(),
+        });
+        return true;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `teams/${teamId}`);
+      }
+    },
+    [city.teams],
+  );
+
+  const clearDynamiteLock = useCallback(async (teamId: string) => {
+    try {
+      await updateDoc(doc(db, 'teams', teamId), {
+        dynamiteLock: null,
+        updatedAt: serverTimestamp(),
+      });
+    } catch {
+      // ignore if team already deleted
+    }
+  }, []);
+
+  // Dynamite: supports both 'precision' (1 block) and 'throw' (all blocks in blast radius)
+  const detonateDynamiteArea = useCallback(
+    async (
+      teamId: string,
+      blockIds: string[],
+      mode: DynamiteMode,
+      reason?: string,
+    ): Promise<boolean> => {
       const p = profileRef.current;
       const team = city.teams.find((t) => t.id === teamId);
       if (!p || !team) return false;
       const dynCount = team.materials.dynamite ?? 0;
       if (dynCount <= 0) return false;
-      if (!team.blocks.some((b) => b.id === blockId)) return false;
+
+      const existingIds = new Set(team.blocks.map((b) => b.id));
+      const validIds = Array.from(new Set(blockIds)).filter((id) => existingIds.has(id));
+      if (mode === 'precision' && validIds.length === 0) return false;
 
       const batch = writeBatch(db);
-      batch.delete(doc(db, 'teams', teamId, 'blocks', blockId));
+      for (const bid of validIds) {
+        batch.delete(doc(db, 'teams', teamId, 'blocks', bid));
+      }
       batch.update(doc(db, 'teams', teamId), {
-        materials: { ...team.materials, dynamite: dynCount - 1 },
+        materials: { ...team.materials, dynamite: Math.max(0, dynCount - 1) },
+        dynamiteLock: null,
         updatedAt: serverTimestamp(),
       });
-      writeScoreLog(batch, teamId, p.id, p.name, 0, 'Динамит: точечное удаление 1 блока', 'dynamite');
+      const logMsg =
+        reason ??
+        (mode === 'precision'
+          ? 'Динамит (дрон): точечное удаление 1 блока'
+          : `Динамит (бросок): разрушено блоков — ${validIds.length}`);
+      writeScoreLog(batch, teamId, p.id, p.name, 0, logMsg, 'dynamite');
       try {
         await batch.commit();
         return true;
       } catch (err) {
-        handleFirestoreError(err, OperationType.DELETE, `teams/${teamId}/blocks/${blockId}`);
+        handleFirestoreError(err, OperationType.DELETE, `teams/${teamId}/blocks`);
       }
     },
     [city.teams],
+  );
+
+  const detonateDynamite = useCallback(
+    async (teamId: string, blockId: string): Promise<boolean> => {
+      return detonateDynamiteArea(teamId, [blockId], 'precision');
+    },
+    [detonateDynamiteArea],
+  );
+
+  // Captain-only: Delete entire project, clear blocks/progress/blueprint, reset captain's score
+  const resetTeamProject = useCallback(
+    async (teamId: string, nextBlueprintId = 'free'): Promise<void> => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team) throw new Error('Команда не найдена.');
+      if (team.captainId !== p.id) {
+        throw new Error('Только капитан команды может удалить проект и начать заново.');
+      }
+
+      const blocksSnap = await getDocs(collection(db, 'teams', teamId, 'blocks'));
+      const blockRefs = blocksSnap.docs.map((d) => d.ref);
+      for (let i = 0; i < blockRefs.length; i += 380) {
+        const chunk = blockRefs.slice(i, i + 380);
+        const delBatch = writeBatch(db);
+        chunk.forEach((ref) => delBatch.delete(ref));
+        await delBatch.commit();
+      }
+
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'teams', teamId), {
+        score: 0,
+        level: 1,
+        completedHouse: false,
+        blueprintId: nextBlueprintId,
+        materials: createInitialTeamMaterials(),
+        timer: null,
+        election: null,
+        dynamiteLock: null,
+        updatedAt: serverTimestamp(),
+      });
+
+      // Captain loses accumulated game points upon full project reset; teammates keep personal accounts/points
+      const lostPoints = Math.max(0, Number(p.points) || 0);
+      batch.update(doc(db, 'users', p.id), {
+        points: 0,
+        updatedAt: serverTimestamp(),
+      });
+      batch.update(doc(db, 'publicPlayers', p.id), {
+        points: 0,
+        updatedAt: serverTimestamp(),
+      });
+
+      for (const m of team.members) {
+        if (m.id === p.id) {
+          batch.update(doc(db, 'teams', teamId, 'members', m.id), {
+            score: 0,
+            blocksLaunched: 0,
+            blocksOnPlot: 0,
+            accuracyHits: 0,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          batch.update(doc(db, 'teams', teamId, 'members', m.id), {
+            blocksLaunched: 0,
+            blocksOnPlot: 0,
+            accuracyHits: 0,
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+
+      writeScoreLog(
+        batch,
+        teamId,
+        p.id,
+        p.name,
+        -Math.min(5000, lostPoints),
+        'Полный сброс проекта капитаном — стройка с пустой площадки',
+        'project_reset',
+      );
+
+      const chatId = `tc-reset-${Date.now().toString(36)}`;
+      batch.set(doc(db, 'teams', teamId, 'chat', chatId), {
+        id: chatId,
+        channel: 'team',
+        teamId,
+        playerId: p.id,
+        playerName: p.name,
+        playerColor: p.color,
+        avatarId: p.avatarId,
+        text: `Капитан ${p.name} очистил строительный проект. Начинаем с пустой площадки!`,
+        kind: 'system',
+        createdAt: serverTimestamp(),
+      });
+
+      try {
+        await batch.commit();
+        prevBlockIdsRef.current[teamId] = new Set();
+        setBlocksByTeam((prev) => ({ ...prev, [teamId]: [] }));
+        cbRef.current.onTeamBlocksSynced?.(teamId, []);
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `teams/${teamId}`);
+      }
+    },
+    [city.teams],
+  );
+
+  // Captain-only: Delete the entire team and subcollections cleanly
+  const deleteTeam = useCallback(
+    async (teamId: string): Promise<void> => {
+      const p = profileRef.current;
+      const team = city.teams.find((t) => t.id === teamId);
+      if (!p || !team) throw new Error('Команда не найдена.');
+      if (team.captainId !== p.id) {
+        throw new Error('Только капитан может удалить команду.');
+      }
+
+      const subNames = ['blocks', 'joinRequests', 'invites', 'chat', 'scoreLogs'] as const;
+      const refsToDelete = [];
+      for (const sub of subNames) {
+        const snap = await getDocs(collection(db, 'teams', teamId, sub));
+        for (const d of snap.docs) refsToDelete.push(d.ref);
+      }
+      const membersSnap = await getDocs(collection(db, 'teams', teamId, 'members'));
+      for (const d of membersSnap.docs) {
+        if (d.id !== p.id) refsToDelete.push(d.ref);
+      }
+
+      for (let i = 0; i < refsToDelete.length; i += 380) {
+        const chunk = refsToDelete.slice(i, i + 380);
+        const delBatch = writeBatch(db);
+        chunk.forEach((ref) => delBatch.delete(ref));
+        await delBatch.commit();
+      }
+
+      const finalBatch = writeBatch(db);
+      finalBatch.update(doc(db, 'publicPlayers', p.id), {
+        teamId: null,
+        updatedAt: serverTimestamp(),
+      });
+      finalBatch.delete(doc(db, 'teams', teamId, 'members', p.id));
+      finalBatch.delete(doc(db, 'teams', teamId));
+
+      try {
+        await finalBatch.commit();
+        setRawTeams((prev) => prev.filter((t) => t.id !== teamId));
+        setMembersByTeam((prev) => {
+          const next = { ...prev };
+          delete next[teamId];
+          return next;
+        });
+        setBlocksByTeam((prev) => {
+          const next = { ...prev };
+          delete next[teamId];
+          return next;
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.DELETE, `teams/${teamId}`);
+      }
+    },
+    [city.teams],
+  );
+
+  // Full self-service account & personal data deletion with mandatory re-authentication
+  const deleteMyAccountAndData = useCallback(
+    async (password?: string): Promise<void> => {
+      const currentUser = auth.currentUser;
+      const p = profileRef.current;
+      if (!currentUser || !p) {
+        throw new Error('Необходимо войти в аккаунт для удаления.');
+      }
+      setAuthBusy(true);
+      setAuthError('');
+      try {
+        const hasPasswordProvider = currentUser.providerData.some(
+          (pd) => pd.providerId === 'password',
+        );
+        if (hasPasswordProvider) {
+          if (!password || !password.trim()) {
+            throw new Error('Введите текущий пароль для подтверждения удаления аккаунта.');
+          }
+          if (!currentUser.email) {
+            throw new Error('Email аккаунта не найден.');
+          }
+          const cred = EmailAuthProvider.credential(currentUser.email, password);
+          await reauthenticateWithCredential(currentUser, cred);
+        } else {
+          await reauthenticateWithPopup(currentUser, googleProvider);
+        }
+
+        const uid = currentUser.uid;
+
+        // 1. Handle team membership / captaincy / solo team cleanup
+        const currentTeam = city.teams.find((t) => t.members.some((m) => m.id === uid));
+        if (currentTeam) {
+          if (currentTeam.captainId === uid && currentTeam.members.length <= 1) {
+            await deleteTeam(currentTeam.id);
+          } else {
+            await leaveTeam(currentTeam.id);
+          }
+        }
+
+        // 2. Remove pending joinRequests, likes/votes, invites, and anonymize remaining blocks
+        for (const t of city.teams) {
+          if (t.joinRequests.some((r) => r.playerId === uid)) {
+            await deleteDoc(doc(db, 'teams', t.id, 'joinRequests', uid)).catch(() => {});
+          }
+          if (t.likes.includes(uid) || t.votes.includes(uid)) {
+            await updateDoc(doc(db, 'teams', t.id), {
+              likes: t.likes.filter((id) => id !== uid),
+              votes: t.votes.filter((id) => id !== uid),
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+          const myTeamBlocks = t.blocks.filter((b) => b.ownerId === uid);
+          for (const blk of myTeamBlocks) {
+            await updateDoc(doc(db, 'teams', t.id, 'blocks', blk.id), {
+              ownerName: 'Удалённый игрок',
+              ownerColor: '#94A3B8',
+              updatedAt: serverTimestamp(),
+            }).catch(() => {});
+          }
+          const myTeamChatSnap = await getDocs(
+            query(collection(db, 'teams', t.id, 'chat'), where('playerId', '==', uid)),
+          ).catch(() => null);
+          if (myTeamChatSnap) {
+            for (const d of myTeamChatSnap.docs) {
+              await deleteDoc(d.ref).catch(() => {});
+            }
+          }
+        }
+
+        // 3. Delete incoming/outgoing pending invites
+        for (const inv of incomingInvites) {
+          await deleteDoc(doc(db, 'teams', inv.teamId, 'invites', inv.id)).catch(() => {});
+        }
+
+        // 4. Delete user's own global cityChat messages
+        const cityChatSnap = await getDocs(
+          query(collection(db, 'cityChat'), where('playerId', '==', uid)),
+        ).catch(() => null);
+        if (cityChatSnap) {
+          for (const d of cityChatSnap.docs) {
+            await deleteDoc(d.ref).catch(() => {});
+          }
+        }
+
+        // 5. Delete personal profile & public player card
+        const finalBatch = writeBatch(db);
+        finalBatch.delete(doc(db, 'users', uid));
+        finalBatch.delete(doc(db, 'publicPlayers', uid));
+        await finalBatch.commit();
+
+        // 6. Permanently delete account from Firebase Authentication
+        await deleteUser(currentUser);
+      } catch (err) {
+        const msg = mapAuthErrorMessage(err);
+        setAuthError(msg);
+        throw new Error(msg);
+      } finally {
+        setAuthBusy(false);
+      }
+    },
+    [city.teams, incomingInvites, deleteTeam, leaveTeam],
   );
 
   const buyMaterialPack = useCallback(
@@ -2219,7 +2566,13 @@ export function useCitySync({
     launchBlock,
     syncBlocks,
     reclaimFallenBlock,
+    acquireDynamiteLock,
+    clearDynamiteLock,
+    detonateDynamiteArea,
     detonateDynamite,
+    resetTeamProject,
+    deleteTeam,
+    deleteMyAccountAndData,
     buyMaterialPack,
     startBuildTimer,
     resolveBuildTimer,

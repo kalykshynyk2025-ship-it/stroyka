@@ -172,32 +172,49 @@ export default function App() {
     if (activeArenaTeamId) {
       return (
         citySync.city.teams.find((t) => t.id === activeArenaTeamId) ??
-        myTeam ??
-        citySync.city.teams[0] ??
         null
       );
     }
     return myTeam ?? citySync.city.teams[0] ?? null;
   }, [citySync.city.teams, activeArenaTeamId, myTeam]);
 
+  const isPasswordAccount = Boolean(
+    citySync.authUser?.providerData?.some((pd) => pd.providerId === 'password'),
+  );
+
   let content: React.ReactNode;
 
   if (profile && screen === 'arena' && !arenaTeam) {
     content = (
-      <div className="min-h-screen w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
+      <div className="min-h-[100dvh] w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
         <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
           <h2 className="font-display text-xl font-black text-[#2E1065]">
-            Загружаем стройплощадку...
+            Площадка не найдена или удалена
           </h2>
           <p className="text-sm text-slate-700">
-            Синхронизируем участок команды и 3D-рогатку с сервером.
+            Возможно, капитан распустил команду или участок ещё синхронизируется с сервером.
           </p>
-          <button
-            onClick={() => setScreen('menu')}
-            className="px-6 py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
-          >
-            Вернуться в меню
-          </button>
+          <div className="flex flex-wrap justify-center gap-2.5">
+            <button
+              onClick={() => {
+                setActiveArenaTeamId(null);
+                setTeamHubTab('teams');
+                setScreen('teams');
+              }}
+              className="px-5 py-2.5 rounded-2xl bg-[#7548E8] text-white font-display font-black text-sm cursor-pointer"
+            >
+              К списку команд
+            </button>
+            <button
+              onClick={() => {
+                setActiveArenaTeamId(null);
+                setScreen('menu');
+              }}
+              className="px-5 py-2.5 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+            >
+              В меню
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -213,7 +230,16 @@ export default function App() {
         onLaunchBlock={citySync.launchBlock}
         onSyncBlocks={citySync.syncBlocks}
         onReclaimFallen={citySync.reclaimFallenBlock}
-        onDetonateDynamite={citySync.detonateDynamite}
+        onAcquireDynamiteLock={citySync.acquireDynamiteLock}
+        onClearDynamiteLock={citySync.clearDynamiteLock}
+        onDetonateDynamiteArea={citySync.detonateDynamiteArea}
+        onResetProject={citySync.resetTeamProject}
+        onDeleteTeam={async (teamId) => {
+          await citySync.deleteTeam(teamId);
+          setActiveArenaTeamId(null);
+          setTeamHubTab('teams');
+          setScreen('teams');
+        }}
         onBuyMaterial={citySync.buyMaterialPack}
         onSetBuildMode={citySync.setBuildMode}
         onSetBlueprint={citySync.setBlueprintId}
@@ -277,6 +303,11 @@ export default function App() {
         onAddSlingshotSlot={citySync.addSlingshotSlot}
         onInvitePlayer={citySync.sendTeamInvite}
         onSetBuildMode={citySync.setBuildMode}
+        onResetProject={citySync.resetTeamProject}
+        onDeleteTeam={async (teamId) => {
+          await citySync.deleteTeam(teamId);
+          if (activeArenaTeamId === teamId) setActiveArenaTeamId(null);
+        }}
         onEnterArena={(teamId) => {
           setActiveArenaTeamId(teamId);
           setScreen('arena');
@@ -306,6 +337,8 @@ export default function App() {
         onLoginGoogle={citySync.loginWithGoogle}
         onCompleteGoogleProfile={citySync.completeGoogleProfile}
         onLogout={citySync.logout}
+        onDeleteAccount={citySync.deleteMyAccountAndData}
+        isPasswordAccount={isPasswordAccount}
         onUpdateProfile={citySync.updateProfile}
         onInvitePlayer={citySync.sendTeamInvite}
         onRespondInvite={citySync.respondToInvite}

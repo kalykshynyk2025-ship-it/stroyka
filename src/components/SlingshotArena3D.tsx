@@ -3,9 +3,11 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
+  AlertTriangle,
   ArrowLeft,
   Award,
   Bomb,
+  Camera,
   Check,
   Clock,
   Crosshair,
@@ -15,16 +17,22 @@ import {
   Heart,
   History,
   Layers,
+  Lock,
   Magnet,
   Map as MapIcon,
   MessageSquare,
+  Move,
   RefreshCw,
   RotateCcw,
   RotateCw,
   Send,
   ShoppingBag,
+  Sliders,
   ThumbsUp,
+  Trash2,
   Users,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import {
@@ -46,6 +54,7 @@ import {
 import type {
   BuildMode,
   ChatMessage,
+  DynamiteMode,
   MaterialId,
   MaterialStockKey,
   PlacedBlock3D,
@@ -77,7 +86,25 @@ interface SlingshotArena3DProps {
   onLaunchBlock: (block: PlacedBlock3D) => void;
   onSyncBlocks: (teamId: string, blocks: PlacedBlock3D[]) => void;
   onReclaimFallen: (teamId: string, blockId: string) => void;
-  onDetonateDynamite: (teamId: string, blockId: string) => Promise<boolean>;
+  onAcquireDynamiteLock: (
+    teamId: string,
+    params: {
+      mode: DynamiteMode;
+      targetBlockIds: string[];
+      targetPos: [number, number, number];
+      radius: number;
+      durationMs?: number;
+    },
+  ) => Promise<boolean>;
+  onClearDynamiteLock: (teamId: string) => Promise<void>;
+  onDetonateDynamiteArea: (
+    teamId: string,
+    blockIds: string[],
+    mode: DynamiteMode,
+    reason?: string,
+  ) => Promise<boolean>;
+  onResetProject: (teamId: string, nextBlueprintId?: string) => Promise<void>;
+  onDeleteTeam: (teamId: string) => Promise<void>;
   onBuyMaterial: (teamId: string, key: MaterialStockKey) => Promise<{ ok: boolean; message: string }>;
   onSetBuildMode: (teamId: string, mode: BuildMode) => void;
   onSetBlueprint: (teamId: string, blueprintId: string) => void;
@@ -99,11 +126,21 @@ interface SlingshotArena3DProps {
 }
 
 type CameraPreset = 'first_person' | 'side' | 'top';
+type MobileDockTab = 'blocks' | 'materials' | 'aim';
+
+interface PendingDynamiteConfirm {
+  mode: DynamiteMode;
+  targetPos: [number, number, number];
+  targetBlockIds: string[];
+  launchVel?: [number, number, number];
+  label: string;
+}
 
 const GRAVITY_Y = -11;
+const DYNAMITE_BLAST_RADIUS = 1.65;
 
 const getResponsiveFov = (aspect: number) =>
-  Math.min(82, Math.max(54, THREE.MathUtils.radToDeg(2 * Math.atan(0.86 / Math.max(0.5, aspect)))));
+  Math.min(84, Math.max(54, THREE.MathUtils.radToDeg(2 * Math.atan(0.86 / Math.max(0.45, aspect)))));
 
 function computeSlotBasis(slot: SlingshotSlot) {
   const base = new THREE.Vector3(slot.position[0], 0, slot.position[2]);
@@ -121,6 +158,85 @@ function computeSlotBasis(slot: SlingshotSlot) {
   return { base, yaw, fwd, right, anchor, launchOrigin, leftFork, rightFork };
 }
 
+function buildDynamiteBundleMesh(scale = 1): THREE.Group {
+  const g = new THREE.Group();
+  const stickMat = new THREE.MeshStandardMaterial({ color: '#D95B4D', roughness: 0.45 });
+  const bandMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.4 });
+  const cyl = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.42, 12), stickMat);
+  cyl.rotation.z = Math.PI / 2;
+  const band = new THREE.Mesh(new THREE.CylinderGeometry(0.118, 0.118, 0.09, 12), bandMat);
+  band.rotation.z = Math.PI / 2;
+  const spark = new THREE.Mesh(
+    new THREE.SphereGeometry(0.065, 8, 8),
+    new THREE.MeshBasicMaterial({ color: '#FFB83D' }),
+  );
+  spark.position.set(0.24, 0.05, 0);
+  spark.userData.isSpark = true;
+  g.add(cyl, band, spark);
+  g.scale.setScalar(scale);
+  return g;
+}
+
+function buildQuadcopterDroneGroup(): THREE.Group {
+  const drone = new THREE.Group();
+  const bodyMat = new THREE.MeshStandardMaterial({ color: '#312E81', roughness: 0.35, metalness: 0.4 });
+  const accentMat = new THREE.MeshStandardMaterial({ color: '#48C9D8', roughness: 0.3, metalness: 0.2 });
+  const armMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.5 });
+  const rotorMat = new THREE.MeshBasicMaterial({
+    color: '#B7F542',
+    transparent: true,
+    opacity: 0.72,
+    side: THREE.DoubleSide,
+  });
+
+  const hull = new THREE.Mesh(new THREE.BoxGeometry(0.36, 0.12, 0.36), bodyMat);
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(0.14, 12, 10), accentMat);
+  dome.position.y = 0.06;
+  const led = new THREE.Mesh(
+    new THREE.SphereGeometry(0.045, 8, 8),
+    new THREE.MeshBasicMaterial({ color: '#FFB83D' }),
+  );
+  led.position.set(0, 0.11, 0.15);
+  drone.add(hull, dome, led);
+
+  const armOffsets: [number, number][] = [
+    [-0.26, -0.26],
+    [0.26, -0.26],
+    [-0.26, 0.26],
+    [0.26, 0.26],
+  ];
+  for (const [ax, az] of armOffsets) {
+    const arm = new THREE.Mesh(new THREE.BoxGeometry(0.34, 0.035, 0.05), armMat);
+    arm.position.set(ax * 0.5, 0.02, az * 0.5);
+    arm.rotation.y = Math.atan2(ax, az) + Math.PI / 2;
+
+    const motor = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.045, 0.07, 10), accentMat);
+    motor.position.set(ax, 0.05, az);
+
+    const bladeGroup = new THREE.Group();
+    bladeGroup.position.set(ax, 0.095, az);
+    bladeGroup.userData.isRotor = true;
+    const b1 = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.01, 0.04), rotorMat);
+    const b2 = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.01, 0.28), rotorMat);
+    const ring = new THREE.Mesh(new THREE.RingGeometry(0.13, 0.155, 18), rotorMat);
+    ring.rotation.x = -Math.PI / 2;
+    bladeGroup.add(b1, b2, ring);
+
+    drone.add(arm, motor, bladeGroup);
+  }
+
+  const clampTether = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.24, 6), armMat);
+  clampTether.position.set(0, -0.15, 0);
+  drone.add(clampTether);
+
+  const carriedCharge = buildDynamiteBundleMesh(0.78);
+  carriedCharge.position.set(0, -0.28, 0);
+  carriedCharge.userData.isCarriedCharge = true;
+  drone.add(carriedCharge);
+
+  return drone;
+}
+
 export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   team,
   player,
@@ -130,7 +246,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   onLaunchBlock,
   onSyncBlocks,
   onReclaimFallen,
-  onDetonateDynamite,
+  onAcquireDynamiteLock,
+  onClearDynamiteLock,
+  onDetonateDynamiteArea,
+  onResetProject,
+  onDeleteTeam,
   onBuyMaterial,
   onSetBuildMode,
   onSetBlueprint,
@@ -150,8 +270,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
   const [selectedTool, setSelectedTool] = useState<MaterialStockKey>('brick_block');
   const [selectedMaterial, setSelectedMaterial] = useState<MaterialId>('brick');
+  const [dynamiteMode, setDynamiteMode] = useState<DynamiteMode>('throw');
   const [yawSteps, setYawSteps] = useState<number>(0);
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('first_person');
+  const [interactionMode, setInteractionMode] = useState<'aim' | 'camera'>('aim');
   const [magnetStrength, setMagnetStrength] = useState<number>(75);
   const [magnetLinksCount, setMagnetLinksCount] = useState<number>(0);
 
@@ -161,33 +283,57 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const [manualSteerDeg, setManualSteerDeg] = useState<number>(0);
   const [manualPitchOffset, setManualPitchOffset] = useState<number>(0);
 
-  // Drawers & Modals
+  // Audio state synced with global soundEngine
+  const [soundMuted, setSoundMuted] = useState<boolean>(() => soundEngine.isMuted());
+  const [soundVolume, setSoundVolume] = useState<number>(() => Math.round(soundEngine.getVolume() * 100));
+  const [audioPopoverOpen, setAudioPopoverOpen] = useState<boolean>(false);
+
+  // Drawers & Modals (collapsed by default so plot is never obstructed)
   const [chatOpen, setChatOpen] = useState<boolean>(false);
   const [chatTab, setChatTab] = useState<'team' | 'city'>('team');
   const [chatInput, setChatInput] = useState('');
   const [inventoryOpen, setInventoryOpen] = useState<boolean>(true);
+  const [mobileDockTab, setMobileDockTab] = useState<MobileDockTab>('blocks');
+  const [projectPanelOpen, setProjectPanelOpen] = useState<boolean>(false);
   const [blueprintModalOpen, setBlueprintModalOpen] = useState<boolean>(false);
   const [shopOpen, setShopOpen] = useState<boolean>(false);
   const [scoreLogsOpen, setScoreLogsOpen] = useState<boolean>(false);
   const [timerModalOpen, setTimerModalOpen] = useState<boolean>(false);
+  const [captainProjectModalOpen, setCaptainProjectModalOpen] = useState<boolean>(false);
+  const [captainActionStep, setCaptainActionStep] = useState<'menu' | 'confirm_reset' | 'confirm_delete'>('menu');
+  const [resetNextBlueprint, setResetNextBlueprint] = useState<string>('free');
+  const [captainActionBusy, setCaptainActionBusy] = useState<boolean>(false);
   const [blueprintVisible, setBlueprintVisible] = useState<boolean>(true);
   const [toast, setToast] = useState('');
   const [webglFailed, setWebglFailed] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  const [pendingDynamiteConfirm, setPendingDynamiteConfirm] = useState<PendingDynamiteConfirm | null>(null);
+  const [localLockBusy, setLocalLockBusy] = useState<boolean>(false);
 
   const [aimHud, setAimHud] = useState<{
     active: boolean;
     powerPct: number;
     yawDeg: number;
     pitchDeg: number;
-    hitsBlueprint: boolean;
-  }>({ active: false, powerPct: 48, yawDeg: 0, pitchDeg: 32, hitsBlueprint: false });
+  }>({ active: false, powerPct: 48, yawDeg: 0, pitchDeg: 32 });
 
   const [fallenBlockIds, setFallenBlockIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    return soundEngine.subscribe(() => {
+      setSoundMuted(soundEngine.isMuted());
+      setSoundVolume(Math.round(soundEngine.getVolume() * 100));
+    });
+  }, []);
 
   const isCaptain = team.captainId === player.id;
   const isDynamiteSelected = selectedTool === 'dynamite';
   const activeShape: ShapeId = isDynamiteSelected ? 'cube' : selectedTool;
+  const isDynamiteLocked =
+    localLockBusy ||
+    Boolean(team.dynamiteLock?.active && team.dynamiteLock.expiresAtMs > nowTick);
+
   const isMyTurn =
     !isSpectating &&
     (team.buildMode === 'free' ||
@@ -218,14 +364,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       ? Math.round((blueprintProgress.filled / blueprintProgress.total) * 100)
       : Math.round((completedMilestoneCount / milestones.length) * 100);
 
+  const toastTimerRef = useRef<number | null>(null);
   const showToast = (msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast(''), 2600);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(''), 2600);
   };
 
-  // Timer tick & automatic resolution when stage finishes or time expires
+  // Timer & dynamiteLock live ticker
   useEffect(() => {
-    if (!team.timer?.active) return;
+    if (!team.timer?.active && !team.dynamiteLock?.active) return;
     const iv = window.setInterval(() => {
       const now = Date.now();
       setNowTick(now);
@@ -240,9 +388,17 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           showToast('Этап построен вовремя! Бонусные очки начислены!');
         }
       }
-    }, 1000);
+    }, 500);
     return () => clearInterval(iv);
-  }, [team.timer, isCaptain, blueprintProgress.activeStage, blueprintProgress.total, team.id, onResolveTimer]);
+  }, [
+    team.timer,
+    team.dynamiteLock,
+    isCaptain,
+    blueprintProgress.activeStage,
+    blueprintProgress.total,
+    team.id,
+    onResolveTimer,
+  ]);
 
   // Refs for Three.js + Cannon-es loop
   const worldRef = useRef<CANNON.World | null>(null);
@@ -254,6 +410,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const blueprintGroupRef = useRef<THREE.Group | null>(null);
   const slingshotVisualsGroupRef = useRef<THREE.Group | null>(null);
   const cannonMatMapRef = useRef<Record<MaterialId, CANNON.Material> | null>(null);
+  const highlightTargetIdRef = useRef<string | null>(null);
+
   const blockEntitiesRef = useRef<
     Map<
       string,
@@ -262,8 +420,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         body: CANNON.Body;
         meta: PlacedBlock3D;
         spawnedAtMs: number;
+        isFreshLocalLaunch: boolean;
         magnetEnabled: boolean;
         lockedToFoundation: boolean;
+        blueprintSoundPlayed?: boolean;
+        wrongSpotChecked?: boolean;
       }
     >
   >(new Map());
@@ -272,10 +433,53 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const foundationConstraintsRef = useRef<Map<string, CANNON.LockConstraint>>(new Map());
   const dirtySyncIdsRef = useRef<Set<string>>(new Set());
 
+  // Camera orbit / zoom offsets (touch pinch + drag + wheel)
+  const cameraOffsetRef = useRef({
+    yaw: 0,
+    pitch: 0,
+    zoom: 1,
+  });
+  const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const gestureModeRef = useRef<'none' | 'aim' | 'orbit' | 'pinch'>('none');
+  const lastOrbitPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lastPinchRef = useRef<{ dist: number; cx: number; cy: number }>({ dist: 0, cx: 0, cy: 0 });
+
+  // Active 3D Dynamite animations (throw projectile, quadcopter drone delivery, blast wave)
+  const throwAnimRef = useRef<{
+    active: boolean;
+    startedAtMs: number;
+    durationMs: number;
+    origin: THREE.Vector3;
+    vel: THREE.Vector3;
+    targetPos: THREE.Vector3;
+    exploded: boolean;
+    onDone?: () => void;
+  } | null>(null);
+
+  const droneAnimRef = useRef<{
+    active: boolean;
+    startedAtMs: number;
+    targetPos: THREE.Vector3;
+    attached: boolean;
+    exploded: boolean;
+    onDone?: () => void;
+  } | null>(null);
+
+  const blastAnimRef = useRef<{
+    active: boolean;
+    startedAtMs: number;
+    pos: THREE.Vector3;
+    radius: number;
+    cameraKick: number;
+  } | null>(null);
+
+  const lastRemoteLockAnimRef = useRef<number>(0);
+
   const liveConfigRef = useRef({
     selectedTool,
     activeShape,
     isDynamiteSelected,
+    dynamiteMode,
     selectedMaterial,
     yawSteps,
     cameraPreset,
@@ -286,6 +490,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     manualPitchOffset,
     isSpectating,
     isMyTurn,
+    isDynamiteLocked,
     team,
     player,
     myBasis,
@@ -295,6 +500,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     selectedTool,
     activeShape,
     isDynamiteSelected,
+    dynamiteMode,
     selectedMaterial,
     yawSteps,
     cameraPreset,
@@ -305,6 +511,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     manualPitchOffset,
     isSpectating,
     isMyTurn,
+    isDynamiteLocked,
     team,
     player,
     myBasis,
@@ -320,7 +527,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     powerPct: 48,
   });
 
-  // Compute Launch Velocity from slot basis + power + steer + arc preset
   const computeLaunchVelocity = (
     powerNorm: number,
     steerDeg: number,
@@ -329,7 +535,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   ): THREE.Vector3 => {
     const basis = liveConfigRef.current.myBasis;
     const clampedPower = THREE.MathUtils.clamp(powerNorm, 0.12, 1.0);
-    // Notice: Reduced, realistic launch force tuned for 9m x 7m plot
     const forwardSpeed = 1.65 + clampedPower * 4.35;
     let baseVy = 2.4 + clampedPower * 2.4;
     if (arc === 'low') baseVy = 1.45 + clampedPower * 1.85;
@@ -348,7 +553,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     return new THREE.Vector3(dir.x * forwardSpeed, vy, dir.z * forwardSpeed);
   };
 
-  // Update preview aim velocity when sliders/arc change while idle
   useEffect(() => {
     if (!aimStateRef.current.active) {
       aimStateRef.current.launchVel.copy(
@@ -358,7 +562,61 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
   }, [manualPower, manualSteerDeg, manualPitchOffset, throwArc, myBasis]);
 
-  // BFS connectivity check
+  // Update highlighted target block ref when confirmation modal opens/closes
+  useEffect(() => {
+    if (pendingDynamiteConfirm && pendingDynamiteConfirm.mode === 'precision') {
+      highlightTargetIdRef.current = pendingDynamiteConfirm.targetBlockIds[0] ?? null;
+    } else {
+      highlightTargetIdRef.current = null;
+    }
+  }, [pendingDynamiteConfirm]);
+
+  // Clear local entities if team.blocks was wiped remotely (e.g. captain reset project)
+  useEffect(() => {
+    if (team.blocks.length === 0 && blockEntitiesRef.current.size > 0) {
+      for (const id of Array.from(blockEntitiesRef.current.keys())) {
+        removeEntity(id);
+      }
+      setFallenBlockIds([]);
+    }
+  }, [team.blocks.length]);
+
+  // Play remote teammate dynamite animation when team.dynamiteLock triggers from another user
+  useEffect(() => {
+    const lk = team.dynamiteLock;
+    if (!lk || !lk.active || lk.actorId === player.id) return;
+    if (lk.startedAtMs <= lastRemoteLockAnimRef.current) return;
+    lastRemoteLockAnimRef.current = lk.startedAtMs;
+
+    const targetVec = new THREE.Vector3(lk.targetPos[0], lk.targetPos[1], lk.targetPos[2]);
+    if (lk.mode === 'precision') {
+      soundEngine.playDroneDeliver();
+      droneAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        targetPos: targetVec.clone(),
+        attached: false,
+        exploded: false,
+      };
+    } else {
+      const origin = new THREE.Vector3(myBasis.launchOrigin.x, myBasis.launchOrigin.y, myBasis.launchOrigin.z);
+      const flightSec = 0.65;
+      const vx = (targetVec.x - origin.x) / flightSec;
+      const vz = (targetVec.z - origin.z) / flightSec;
+      const vy = (targetVec.y - origin.y - 0.5 * GRAVITY_Y * flightSec * flightSec) / flightSec;
+      soundEngine.playLaunch(0.7);
+      throwAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        durationMs: flightSec * 1000,
+        origin,
+        vel: new THREE.Vector3(vx, vy, vz),
+        targetPos: targetVec.clone(),
+        exploded: false,
+      };
+    }
+  }, [team.dynamiteLock, player.id, myBasis.launchOrigin]);
+
   const areBlocksConnected = (idA: string, idB: string): boolean => {
     if (idA === idB) return true;
     const adj = lockLinksRef.current;
@@ -389,7 +647,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const ent = blockEntitiesRef.current.get(blockId);
     if (!world || !foundationBody || !ent || ent.lockedToFoundation) return;
 
-    // Make foundation blocks immovable on the slab while preserving rigid collision
     ent.body.velocity.set(0, 0, 0);
     ent.body.angularVelocity.set(0, 0, 0);
     ent.body.linearDamping = 0.72;
@@ -469,8 +726,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     body.addEventListener('collide', (e: any) => {
       const impactVel = Math.abs(e.contact.getImpactVelocityAlongNormal());
-      if (impactVel > 1.2) {
-        soundEngine.playImpact(block.materialId as MaterialId, impactVel * 1.4);
+      if (impactVel > 1.35) {
+        soundEngine.playImpact(block.materialId as MaterialId, Math.min(8, impactVel * 1.3));
       }
     });
 
@@ -480,8 +737,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       body,
       meta: { ...block },
       spawnedAtMs: performance.now(),
+      isFreshLocalLaunch: isFreshLaunch,
       magnetEnabled: isFreshLaunch,
       lockedToFoundation: false,
+      blueprintSoundPlayed: Boolean(block.blueprintSlotId),
+      wrongSpotChecked: !isFreshLaunch,
     });
 
     if (block.isFoundation && block.onPlot) {
@@ -536,7 +796,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     blockEntitiesRef.current.delete(blockId);
   };
 
-  // Register live remote handlers
   useEffect(() => {
     registerRemoteHandlers({
       onRemoteLaunch: (tId, block) => {
@@ -582,7 +841,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     });
   }, [registerRemoteHandlers]);
 
-  // Rebuild Transparent 3D Blueprint Overlay & Targets whenever blueprint or placed blocks change
+  // Rebuild Transparent 3D Blueprint Overlay & Targets
   useEffect(() => {
     const bpGroup = blueprintGroupRef.current;
     if (!bpGroup) return;
@@ -603,31 +862,28 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       slotObj.position.set(...slot.position);
       slotObj.rotation.y = THREE.MathUtils.degToRad(slot.yawDeg);
 
-      // Transparent fill rendered OVER materials (renderOrder 5, depthWrite false)
       const boxGeo = new THREE.BoxGeometry(w, h, d);
       const fillMat = new THREE.MeshBasicMaterial({
         color: isFilled ? '#68D33B' : isTargetStage ? '#48C9D8' : '#7548E8',
         transparent: true,
-        opacity: isFilled ? 0.08 : isTargetStage ? 0.26 : 0.12,
+        opacity: isFilled ? 0.08 : isTargetStage ? 0.24 : 0.1,
         depthWrite: false,
       });
       const fillMesh = new THREE.Mesh(boxGeo, fillMat);
       fillMesh.renderOrder = 5;
       slotObj.add(fillMesh);
 
-      // Crisp blueprint wireframe outline visible OVER placed blocks
       const edgeGeo = new THREE.EdgesGeometry(boxGeo);
       const edgeMat = new THREE.LineBasicMaterial({
         color: isFilled ? '#68D33B' : isTargetStage ? '#B7F542' : '#7DD3FC',
         transparent: true,
-        opacity: isFilled ? 0.45 : isTargetStage ? 0.95 : 0.55,
+        opacity: isFilled ? 0.42 : isTargetStage ? 0.95 : 0.5,
         depthTest: false,
       });
       const edges = new THREE.LineSegments(edgeGeo, edgeMat);
       edges.renderOrder = 6;
       slotObj.add(edges);
 
-      // Visible Bullseye Target ("мишень") on active buildable slots
       if (isTargetStage) {
         const ringOuter = new THREE.Mesh(
           new THREE.RingGeometry(0.14, 0.22, 24),
@@ -660,7 +916,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
   }, [activeBlueprint, blueprintProgress, blueprintVisible]);
 
-  // Rebuild all team slingshot stations around the plot when slots change
+  // Rebuild all team slingshot stations
   useEffect(() => {
     const group = slingshotVisualsGroupRef.current;
     if (!group) return;
@@ -711,7 +967,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
       station.add(pedestal, stem, collar, leftArm, rightArm, leftCap, rightCap);
 
-      // Teammate stations show static relaxed rubber bands; local player station uses animated bands
       if (!isMine) {
         const bL = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.28, 6), bandMat);
         bL.position.set(-0.14, 1.18, 0);
@@ -760,9 +1015,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.06;
-    renderer.setPixelRatio(
-      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     const initW = Math.max(1, container.clientWidth);
@@ -787,12 +1040,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     pmrem.dispose();
 
     const aspect = initW / initH;
-    const camera = new THREE.PerspectiveCamera(
-      getResponsiveFov(aspect),
-      aspect,
-      0.1,
-      140,
-    );
+    const camera = new THREE.PerspectiveCamera(getResponsiveFov(aspect), aspect, 0.1, 140);
     cameraRef.current = camera;
 
     const initBasis = liveConfigRef.current.myBasis;
@@ -801,11 +1049,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       .addScaledVector(initBasis.fwd, -6.0)
       .addScaledVector(initBasis.right, 2.0)
       .add(new THREE.Vector3(0, 2.3, 0));
-    camera.lookAt(
-      initBasis.right.x * 0.3,
-      0.7,
-      initBasis.right.z * 0.3,
-    );
+    camera.lookAt(initBasis.right.x * 0.3, 0.7, initBasis.right.z * 0.3);
 
     const hemi = new THREE.HemisphereLight('#E0F4FF', '#4F9140', 0.88);
     scene.add(hemi);
@@ -828,7 +1072,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const bank = createMaterialBank(renderer.capabilities.getMaxAnisotropy());
     bankRef.current = bank;
 
-    // Cannon-es World
     const world = new CANNON.World({
       gravity: new CANNON.Vec3(0, GRAVITY_Y, 0),
       allowSleep: true,
@@ -885,7 +1128,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     world.addBody(foundationBody);
     foundationBodyRef.current = foundationBody;
 
-    // Visual Terrain & Foundation Slab
     const grassGeo = new THREE.PlaneGeometry(140, 140);
     const grassMat = new THREE.MeshStandardMaterial({ color: '#58BA48', roughness: 0.9 });
     const grassMesh = new THREE.Mesh(grassGeo, grassMat);
@@ -921,7 +1163,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     curbMesh.position.set(0, 0.07, 0);
     scene.add(curbMesh);
 
-    // Groups for Blueprint Overlay & Team Slingshots
     const bpGroup = new THREE.Group();
     scene.add(bpGroup);
     blueprintGroupRef.current = bpGroup;
@@ -930,33 +1171,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     scene.add(slingshotStationsGroup);
     slingshotVisualsGroupRef.current = slingshotStationsGroup;
 
-    // Animated rubber bands for local player's slingshot
     const activeBandMat = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.35 });
     const bandLeft = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 1, 8), activeBandMat);
     const bandRight = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.024, 1, 8), activeBandMat);
     scene.add(bandLeft, bandRight);
 
-    // Loaded Preview Mesh inside local player's slingshot pouch
     const buildPreviewMesh = (tool: MaterialStockKey, matId: MaterialId, playerClr: string) => {
       if (tool === 'dynamite') {
-        const g = new THREE.Group();
-        const cyl = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.11, 0.11, 0.42, 12),
-          new THREE.MeshStandardMaterial({ color: '#D95B4D', roughness: 0.5 }),
-        );
-        cyl.rotation.z = Math.PI / 2;
-        const band = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.115, 0.115, 0.08, 12),
-          new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.4 }),
-        );
-        band.rotation.z = Math.PI / 2;
-        const spark = new THREE.Mesh(
-          new THREE.SphereGeometry(0.06, 8, 8),
-          new THREE.MeshBasicMaterial({ color: '#FFB83D' }),
-        );
-        spark.position.set(0.24, 0.05, 0);
-        g.add(cyl, band, spark);
-        return g;
+        return buildDynamiteBundleMesh(0.95);
       }
       const m = createElementMesh3D(tool, matId, bank, playerClr);
       m.scale.setScalar(0.66);
@@ -972,7 +1194,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     scene.add(loadedPreviewMesh);
     let lastPreviewKey = `${liveConfigRef.current.selectedTool}:${liveConfigRef.current.selectedMaterial}:${liveConfigRef.current.yawSteps}`;
 
-    // Dashed Trajectory Line & Landing Target Ring
     const trajDashes: THREE.Mesh[] = [];
     const dashGeo = new THREE.BoxGeometry(0.05, 0.05, 0.18);
     const dashMatLime = new THREE.MeshStandardMaterial({
@@ -984,6 +1205,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       color: '#FFFFFF',
       emissive: '#48C9D8',
       emissiveIntensity: 0.25,
+    });
+    const dashMatDynamite = new THREE.MeshStandardMaterial({
+      color: '#FF5A4E',
+      emissive: '#FFB83D',
+      emissiveIntensity: 0.45,
     });
     for (let i = 0; i < 32; i++) {
       const dm = new THREE.Mesh(dashGeo, i % 2 === 0 ? dashMatLime : dashMatWhite);
@@ -1001,6 +1227,81 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     targetRing.visible = false;
     scene.add(targetRing);
 
+    // Blast-radius preview ring for Dynamite Throw mode
+    const blastPreviewMat = new THREE.MeshBasicMaterial({
+      color: '#EF4444',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.68,
+    });
+    const blastPreviewRing = new THREE.Mesh(
+      new THREE.RingGeometry(DYNAMITE_BLAST_RADIUS - 0.1, DYNAMITE_BLAST_RADIUS, 40),
+      blastPreviewMat,
+    );
+    blastPreviewRing.rotation.x = -Math.PI / 2;
+    blastPreviewRing.visible = false;
+    scene.add(blastPreviewRing);
+
+    // Selection wireframe box for Precision Dynamite target highlight
+    const precisionHighlightBox = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({
+        color: '#FF453A',
+        wireframe: true,
+        transparent: true,
+        opacity: 0.95,
+      }),
+    );
+    precisionHighlightBox.visible = false;
+    scene.add(precisionHighlightBox);
+
+    // 3D Flying Dynamite Stick + Quadcopter Drone + Explosion Wave + Sparks
+    const thrownDynamiteMesh = buildDynamiteBundleMesh(1.1);
+    thrownDynamiteMesh.visible = false;
+    scene.add(thrownDynamiteMesh);
+
+    const droneGroup = buildQuadcopterDroneGroup();
+    droneGroup.visible = false;
+    scene.add(droneGroup);
+
+    const attachedDroneDynamite = buildDynamiteBundleMesh(0.95);
+    attachedDroneDynamite.visible = false;
+    scene.add(attachedDroneDynamite);
+
+    const blastSphereMat = new THREE.MeshBasicMaterial({
+      color: '#FF6B2C',
+      transparent: true,
+      opacity: 0.75,
+    });
+    const blastSphere = new THREE.Mesh(new THREE.SphereGeometry(1, 20, 14), blastSphereMat);
+    blastSphere.visible = false;
+    scene.add(blastSphere);
+
+    const blastRingMeshMat = new THREE.MeshBasicMaterial({
+      color: '#FFB83D',
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+    });
+    const blastShockRing = new THREE.Mesh(new THREE.RingGeometry(0.75, 1.0, 32), blastRingMeshMat);
+    blastShockRing.rotation.x = -Math.PI / 2;
+    blastShockRing.visible = false;
+    scene.add(blastShockRing);
+
+    const sparkMeshes: THREE.Mesh[] = [];
+    const sparkGeo = new THREE.SphereGeometry(0.08, 6, 6);
+    const sparkMat = new THREE.MeshBasicMaterial({ color: '#FFD447' });
+    const sparkDirs: THREE.Vector3[] = [];
+    for (let i = 0; i < 16; i++) {
+      const sp = new THREE.Mesh(sparkGeo, sparkMat);
+      sp.visible = false;
+      scene.add(sp);
+      sparkMeshes.push(sp);
+      sparkDirs.push(
+        new THREE.Vector3(Math.cos((i / 16) * Math.PI * 2), 0.55 + (i % 3) * 0.35, Math.sin((i / 16) * Math.PI * 2)).normalize(),
+      );
+    }
+
     const magnetRing = new THREE.Mesh(
       new THREE.RingGeometry(0.16, 0.28, 20),
       new THREE.MeshBasicMaterial({ color: '#48C9D8', side: THREE.DoubleSide }),
@@ -1015,7 +1316,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     magnetTether.visible = false;
     scene.add(magnetTether);
 
-    // Spawn existing team blocks on mount
     lockLinksRef.current.clear();
     lockConstraintsRef.current = [];
     foundationConstraintsRef.current.clear();
@@ -1103,7 +1403,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       const cfg = liveConfigRef.current;
       const basis = cfg.myBasis;
 
-      // Animate blueprint bullseye targets
       if (blueprintGroupRef.current) {
         blueprintGroupRef.current.traverse((obj) => {
           if (obj.userData.isTarget) {
@@ -1114,10 +1413,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         });
       }
 
-      // 1. Blueprint Slot Magnetism + Foundation Pad Magnetism/Lock + Neighbor Magnetism
+      // 1. Blueprint Slot Magnetism + Foundation Lock + Neighbor Magnetism + Wrong-Spot One-Shot Sound
       let activeMagnetVisual = false;
       const bp = BLUEPRINT_MAP[cfg.team.blueprintId];
       const bpProg = getBlueprintSlotProgress(cfg.team.blueprintId, cfg.team.blocks);
+      const claimedBpSlots = new Set<string>(bpProg.filledSlotIds);
+      for (const e of blockEntitiesRef.current.values()) {
+        if (e.meta.blueprintSlotId) claimedBpSlots.add(e.meta.blueprintSlotId);
+      }
       const strengthNorm = cfg.magnetStrength / 100;
       const snapDist = 0.22 + 0.14 * strengthNorm;
 
@@ -1133,16 +1436,29 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
 
       for (const [idA, entA] of blockEntitiesRef.current.entries()) {
-        if (!entA.magnetEnabled) continue;
-        if (nowMs - entA.spawnedAtMs < 130) continue;
-
         const bx = entA.body.position.x;
         const by = entA.body.position.y;
         const bz = entA.body.position.z;
         const speed = entA.body.velocity.length();
-        const inPlotXY = Math.abs(bx) <= 4.45 && Math.abs(bz) <= 3.45;
 
-        // A) Strong Foundation Lock: if block touches/settles on concrete slab (y <= 0.85)
+        // One-shot wrong-spot detection for freshly launched blocks (never loops!)
+        if (
+          entA.isFreshLocalLaunch &&
+          !entA.wrongSpotChecked &&
+          !entA.meta.blueprintSlotId &&
+          nowMs - entA.spawnedAtMs > 900 &&
+          speed < 0.45 &&
+          bp &&
+          bp.slots.length > 0
+        ) {
+          entA.wrongSpotChecked = true;
+          soundEngine.playWrongSpot();
+        }
+
+        if (!entA.magnetEnabled) continue;
+        if (nowMs - entA.spawnedAtMs < 130) continue;
+
+        const inPlotXY = Math.abs(bx) <= 4.45 && Math.abs(bz) <= 3.45;
         const elHeight = ELEMENT_MAP[entA.meta.shapeId]?.size[1] ?? 0.5;
         const expectedGroundY = 0.4 + elHeight / 2;
         if (
@@ -1152,13 +1468,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           by >= 0.36 &&
           speed < 3.6
         ) {
-          // Check if there is an open foundation blueprint slot nearby
           let snappedToBp = false;
           if (bp && bp.slots.length > 0) {
             for (const slot of bp.slots) {
-              if (!slot.isFoundation || bpProg.filledSlotIds.has(slot.id)) continue;
+              if (!slot.isFoundation || claimedBpSlots.has(slot.id)) continue;
               const d = Math.hypot(bx - slot.position[0], bz - slot.position[2]);
-              if (d < 0.85) {
+              if (d < 0.85 && slot.shapeId === entA.meta.shapeId) {
                 entA.body.position.set(slot.position[0], slot.position[1], slot.position[2]);
                 const q = new THREE.Quaternion().setFromEuler(
                   new THREE.Euler(0, THREE.MathUtils.degToRad(slot.yawDeg), 0),
@@ -1166,13 +1481,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 entA.body.quaternion.set(q.x, q.y, q.z, q.w);
                 entA.meta.blueprintSlotId = slot.id;
                 entA.meta.accuracyBonus = slot.points;
+                claimedBpSlots.add(slot.id);
                 snappedToBp = true;
                 break;
               }
             }
           }
           if (!snappedToBp) {
-            // Keep level flat on foundation concrete slab
             const euler = new THREE.Euler().setFromQuaternion(
               new THREE.Quaternion(
                 entA.body.quaternion.x,
@@ -1191,18 +1506,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           continue;
         }
 
-        // B) Blueprint Target Magnetism for upper layers
         if (cfg.magnetStrength > 0 && bp && bp.slots.length > 0) {
           let bestSlot = null;
           let bestSlotDist = 0.72;
           for (const slot of bp.slots) {
-            if (bpProg.filledSlotIds.has(slot.id)) continue;
+            if (claimedBpSlots.has(slot.id)) continue;
             if (slot.shapeId !== entA.meta.shapeId) continue;
-            const d = Math.hypot(
-              bx - slot.position[0],
-              by - slot.position[1],
-              bz - slot.position[2],
-            );
+            const d = Math.hypot(bx - slot.position[0], by - slot.position[1], bz - slot.position[2]);
             if (d < bestSlotDist) {
               bestSlotDist = d;
               bestSlot = slot;
@@ -1219,10 +1529,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               entA.body.angularVelocity.set(0, 0, 0);
               entA.meta.blueprintSlotId = bestSlot.id;
               entA.meta.accuracyBonus = bestSlot.points;
+              entA.magnetEnabled = false;
+              claimedBpSlots.add(bestSlot.id);
+              dirtySyncIdsRef.current.add(idA);
               if (bestSlot.isFoundation) {
                 lockToFoundation(idA);
               }
-              soundEngine.playScoreBonus();
+              if (!entA.blueprintSoundPlayed) {
+                entA.blueprintSoundPlayed = true;
+                soundEngine.playScoreBonus();
+              }
             } else {
               _magForce.set(
                 bestSlot.position[0] - bx,
@@ -1237,7 +1553,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           }
         }
 
-        // C) Neighbor Socket Magnetic Attraction & LockConstraint
         if (cfg.magnetStrength > 0 && blockEntitiesRef.current.size >= 2) {
           if ((lockLinksRef.current.get(idA)?.size ?? 0) > 0) {
             entA.magnetEnabled = false;
@@ -1380,6 +1695,20 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         }
       }
 
+      // Highlight selected precision-dynamite target block
+      const hlId = highlightTargetIdRef.current;
+      const hlEnt = hlId ? blockEntitiesRef.current.get(hlId) : undefined;
+      if (hlEnt) {
+        const elSz = ELEMENT_MAP[hlEnt.meta.shapeId]?.size ?? [0.6, 0.5, 0.6];
+        precisionHighlightBox.visible = true;
+        precisionHighlightBox.position.copy(hlEnt.mesh.position);
+        precisionHighlightBox.quaternion.copy(hlEnt.mesh.quaternion);
+        const pulse = 1.12 + Math.sin(elapsed * 10) * 0.08;
+        precisionHighlightBox.scale.set(elSz[0] * pulse, elSz[1] * pulse, elSz[2] * pulse);
+      } else {
+        precisionHighlightBox.visible = false;
+      }
+
       syncCounter += 1;
       if (syncCounter % 18 === 0) {
         setFallenBlockIds((prev) =>
@@ -1396,7 +1725,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         }
       }
 
-      // 4. First-Person Left Slingshot Camera Framing (works for ANY corner or side!)
+      // 4. Camera Positioning + Touch/Mouse Orbit & Pinch Zoom + Explosion Kick
+      const camOff = cameraOffsetRef.current;
       const preset = cfg.cameraPreset;
       if (preset === 'first_person') {
         _camTarget
@@ -1412,15 +1742,36 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         _camTarget.set(0, 11.4, 5.2);
         _camLook.set(0, 0.4, 0);
       }
-      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camTarget.x, 5, dt);
-      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camTarget.y, 5, dt);
-      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camTarget.z, 5, dt);
-      _currLook.x = THREE.MathUtils.damp(_currLook.x, _camLook.x, 5, dt);
-      _currLook.y = THREE.MathUtils.damp(_currLook.y, _camLook.y, 5, dt);
-      _currLook.z = THREE.MathUtils.damp(_currLook.z, _camLook.z, 5, dt);
+
+      // Apply user orbit & zoom smoothly around _camLook
+      const relCam = _camTarget.clone().sub(_camLook);
+      if (Math.abs(camOff.yaw) > 0.001) {
+        relCam.applyAxisAngle(_upVec, camOff.yaw);
+      }
+      if (Math.abs(camOff.pitch) > 0.001) {
+        const horizLen = Math.hypot(relCam.x, relCam.z);
+        relCam.y = THREE.MathUtils.clamp(relCam.y + camOff.pitch * horizLen * 0.55, 0.9, 14.5);
+      }
+      relCam.multiplyScalar(camOff.zoom);
+      _camTarget.copy(_camLook).add(relCam);
+
+      // Explosion camera kick
+      if (blastAnimRef.current?.active && blastAnimRef.current.cameraKick > 0.01) {
+        const k = blastAnimRef.current.cameraKick;
+        _camTarget.x += Math.sin(elapsed * 55) * k;
+        _camTarget.y += Math.cos(elapsed * 47) * k * 0.7;
+        blastAnimRef.current.cameraKick *= 0.88;
+      }
+
+      camera.position.x = THREE.MathUtils.damp(camera.position.x, _camTarget.x, 6, dt);
+      camera.position.y = THREE.MathUtils.damp(camera.position.y, _camTarget.y, 6, dt);
+      camera.position.z = THREE.MathUtils.damp(camera.position.z, _camTarget.z, 6, dt);
+      _currLook.x = THREE.MathUtils.damp(_currLook.x, _camLook.x, 6, dt);
+      _currLook.y = THREE.MathUtils.damp(_currLook.y, _camLook.y, 6, dt);
+      _currLook.z = THREE.MathUtils.damp(_currLook.z, _camLook.z, 6, dt);
       camera.lookAt(_currLook);
 
-      // 5. Update Preview Mesh, Bands & Trajectory Line
+      // 5. Update Preview Mesh, Bands & Trajectory Line (supports Blocks + Throw Dynamite!)
       const previewKey = `${cfg.selectedTool}:${cfg.selectedMaterial}:${cfg.yawSteps}`;
       if (previewKey !== lastPreviewKey) {
         scene.remove(loadedPreviewMesh);
@@ -1430,7 +1781,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
 
       const stockCount = cfg.team.materials[cfg.selectedTool] ?? 0;
-      const showSling = !cfg.isSpectating && preset === 'first_person';
+      const showThrowDynamiteAim = cfg.isDynamiteSelected && cfg.dynamiteMode === 'throw';
+      const showSling =
+        !cfg.isSpectating &&
+        !cfg.isDynamiteLocked &&
+        preset === 'first_person' &&
+        (!cfg.isDynamiteSelected || showThrowDynamiteAim);
+
       loadedPreviewMesh.visible = showSling && stockCount > 0 && cfg.isMyTurn;
 
       const aim = aimStateRef.current;
@@ -1438,7 +1795,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         ? aim.launchVel
         : computeLaunchVelocity(cfg.manualPower / 100, cfg.manualSteerDeg, cfg.manualPitchOffset, cfg.throwArc);
 
-      if (showSling && cfg.isMyTurn && !cfg.isDynamiteSelected) {
+      if (showSling && cfg.isMyTurn && stockCount > 0) {
         const pullPos = aim.active ? aim.pullPos : _idlePos.copy(basis.anchor);
         if (!aim.active) pullPos.y += Math.sin(elapsed * 2.5) * 0.04;
         loadedPreviewMesh.position.copy(pullPos);
@@ -1446,18 +1803,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         updateBand(bandLeft, basis.leftFork, pullPos);
         updateBand(bandRight, basis.rightFork, pullPos);
 
-        // Draw crisp dashed trajectory (even when hovering/adjusting sliders so user sees exact aim!)
         let hasHit = false;
         for (let i = 0; i < trajDashes.length; i++) {
           const t = (i + 1) * 0.036;
           const px = basis.launchOrigin.x + activeVel.x * t;
           const py = basis.launchOrigin.y + activeVel.y * t + 0.5 * GRAVITY_Y * t * t;
           const pz = basis.launchOrigin.z + activeVel.z * t;
-          if (py < 0.42 && !hasHit) {
+          if (py < 0.44 && !hasHit) {
             hasHit = true;
             _hitPoint.set(px, 0.44, pz);
           }
           const dash = trajDashes[i];
+          dash.material = showThrowDynamiteAim
+            ? dashMatDynamite
+            : i % 2 === 0
+              ? dashMatLime
+              : dashMatWhite;
           dash.visible = py >= 0.4 && (aim.active || i < 24);
           if (dash.visible) {
             _trajPos.set(px, py, pz);
@@ -1470,14 +1831,23 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           targetRing.visible = true;
           targetRing.position.copy(_hitPoint);
           targetRing.scale.setScalar(0.9 + Math.sin(elapsed * 8) * 0.1);
-          const nearBpTarget = bp?.slots.some(
-            (sl) =>
-              !bpProg.filledSlotIds.has(sl.id) &&
-              Math.hypot(_hitPoint.x - sl.position[0], _hitPoint.z - sl.position[2]) < 0.72,
-          );
-          targetRingMat.color.set(nearBpTarget ? '#FFB83D' : '#B7F542');
+          if (showThrowDynamiteAim) {
+            targetRingMat.color.set('#EF4444');
+            blastPreviewRing.visible = true;
+            blastPreviewRing.position.set(_hitPoint.x, 0.435, _hitPoint.z);
+            blastPreviewMat.opacity = 0.52 + Math.sin(elapsed * 7) * 0.2;
+          } else {
+            blastPreviewRing.visible = false;
+            const nearBpTarget = bp?.slots.some(
+              (sl) =>
+                !bpProg.filledSlotIds.has(sl.id) &&
+                Math.hypot(_hitPoint.x - sl.position[0], _hitPoint.z - sl.position[2]) < 0.72,
+            );
+            targetRingMat.color.set(nearBpTarget ? '#FFB83D' : '#B7F542');
+          }
         } else {
           targetRing.visible = false;
+          blastPreviewRing.visible = false;
         }
       } else {
         _idlePos.copy(basis.anchor);
@@ -1486,6 +1856,135 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         updateBand(bandRight, basis.rightFork, _idlePos);
         for (const d of trajDashes) d.visible = false;
         targetRing.visible = false;
+        blastPreviewRing.visible = false;
+      }
+
+      // 6. Animate Dynamite Throw / Quadcopter Drone / Explosion Shockwave
+      const tAnim = throwAnimRef.current;
+      if (tAnim?.active) {
+        const elSec = (nowMs - tAnim.startedAtMs) / 1000;
+        const durSec = tAnim.durationMs / 1000;
+        if (elSec < durSec) {
+          thrownDynamiteMesh.visible = true;
+          thrownDynamiteMesh.position.set(
+            tAnim.origin.x + tAnim.vel.x * elSec,
+            tAnim.origin.y + tAnim.vel.y * elSec + 0.5 * GRAVITY_Y * elSec * elSec,
+            tAnim.origin.z + tAnim.vel.z * elSec,
+          );
+          thrownDynamiteMesh.rotation.x += dt * 10;
+          thrownDynamiteMesh.rotation.z += dt * 12;
+        } else if (!tAnim.exploded) {
+          tAnim.exploded = true;
+          thrownDynamiteMesh.visible = false;
+          tAnim.active = false;
+          blastAnimRef.current = {
+            active: true,
+            startedAtMs: nowMs,
+            pos: tAnim.targetPos.clone(),
+            radius: DYNAMITE_BLAST_RADIUS,
+            cameraKick: 0.22,
+          };
+          soundEngine.playDynamiteExplosion();
+          tAnim.onDone?.();
+        }
+      } else {
+        thrownDynamiteMesh.visible = false;
+      }
+
+      const dAnim = droneAnimRef.current;
+      if (dAnim?.active) {
+        const elSec = (nowMs - dAnim.startedAtMs) / 1000;
+        droneGroup.traverse((child) => {
+          if (child.userData.isRotor) {
+            child.rotation.y += dt * 28;
+          }
+        });
+
+        const hoverPoint = new THREE.Vector3(dAnim.targetPos.x, dAnim.targetPos.y + 0.68, dAnim.targetPos.z);
+        const startPoint = new THREE.Vector3(dAnim.targetPos.x - 2.6, dAnim.targetPos.y + 4.4, dAnim.targetPos.z + 2.2);
+        const exitPoint = new THREE.Vector3(dAnim.targetPos.x + 2.4, dAnim.targetPos.y + 4.8, dAnim.targetPos.z - 2.0);
+
+        if (elSec < 0.95) {
+          // Approach & descend with dynamite attached to drone
+          const p = THREE.MathUtils.smoothstep(elSec / 0.95, 0, 1);
+          droneGroup.visible = true;
+          droneGroup.position.lerpVectors(startPoint, hoverPoint, p);
+          droneGroup.rotation.z = Math.sin(elapsed * 4) * 0.08;
+          droneGroup.traverse((c) => {
+            if (c.userData.isCarriedCharge) c.visible = true;
+          });
+          attachedDroneDynamite.visible = false;
+        } else if (elSec < 1.55) {
+          // Attach dynamite onto target block and ascend clear
+          if (!dAnim.attached) {
+            dAnim.attached = true;
+            soundEngine.playMagnetSnap();
+          }
+          const p = THREE.MathUtils.smoothstep((elSec - 0.95) / 0.6, 0, 1);
+          droneGroup.visible = true;
+          droneGroup.position.lerpVectors(hoverPoint, exitPoint, p);
+          droneGroup.traverse((c) => {
+            if (c.userData.isCarriedCharge) c.visible = false;
+          });
+          attachedDroneDynamite.visible = true;
+          attachedDroneDynamite.position.set(dAnim.targetPos.x, dAnim.targetPos.y + 0.14, dAnim.targetPos.z);
+          attachedDroneDynamite.scale.setScalar(0.95 + Math.sin(elapsed * 28) * 0.14);
+        } else if (!dAnim.exploded) {
+          dAnim.exploded = true;
+          dAnim.active = false;
+          droneGroup.visible = false;
+          attachedDroneDynamite.visible = false;
+          blastAnimRef.current = {
+            active: true,
+            startedAtMs: nowMs,
+            pos: dAnim.targetPos.clone(),
+            radius: 0.72,
+            cameraKick: 0.14,
+          };
+          soundEngine.playDynamiteExplosion();
+          dAnim.onDone?.();
+        }
+      } else {
+        droneGroup.visible = false;
+        attachedDroneDynamite.visible = false;
+      }
+
+      const bAnim = blastAnimRef.current;
+      if (bAnim?.active) {
+        const p = (nowMs - bAnim.startedAtMs) / 520;
+        if (p < 1) {
+          const rScale = 0.25 + p * bAnim.radius;
+          blastSphere.visible = true;
+          blastSphere.position.copy(bAnim.pos);
+          blastSphere.scale.setScalar(rScale);
+          blastSphereMat.opacity = (1 - p) * 0.72;
+
+          blastShockRing.visible = true;
+          blastShockRing.position.set(bAnim.pos.x, Math.max(0.45, bAnim.pos.y * 0.6), bAnim.pos.z);
+          blastShockRing.scale.setScalar(0.4 + p * bAnim.radius * 1.15);
+          blastRingMeshMat.opacity = (1 - p) * 0.9;
+
+          for (let i = 0; i < sparkMeshes.length; i++) {
+            const sp = sparkMeshes[i];
+            sp.visible = true;
+            const travel = p * (bAnim.radius * 1.35);
+            sp.position.set(
+              bAnim.pos.x + sparkDirs[i].x * travel,
+              bAnim.pos.y + sparkDirs[i].y * travel - p * p * 0.8,
+              bAnim.pos.z + sparkDirs[i].z * travel,
+            );
+            sp.scale.setScalar(Math.max(0.1, 1 - p));
+          }
+        } else {
+          bAnim.active = false;
+          blastSphere.visible = false;
+          blastShockRing.visible = false;
+          for (const sp of sparkMeshes) sp.visible = false;
+        }
+      } else {
+        blastSphere.visible = false;
+        blastShockRing.visible = false;
+        for (const sp of sparkMeshes) sp.visible = false;
       }
 
       renderer.render(scene, camera);
@@ -1515,7 +2014,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       dashGeo.dispose();
       dashMatLime.dispose();
       dashMatWhite.dispose();
+      dashMatDynamite.dispose();
       targetRingMat.dispose();
+      blastPreviewMat.dispose();
+      blastSphereMat.dispose();
+      blastRingMeshMat.dispose();
+      sparkGeo.dispose();
+      sparkMat.dispose();
       activeBandMat.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
@@ -1528,10 +2033,168 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     };
   }, [team.id]);
 
-  // Execute block launch from either pointer release or precision "Запуск!" button
+  // Helper: Predict throw impact point & blocks within blast radius
+  const predictThrowImpact = (launchVel: THREE.Vector3) => {
+    const basis = liveConfigRef.current.myBasis;
+    let impactPos = new THREE.Vector3(0, 0.44, 0);
+    for (let i = 1; i <= 55; i++) {
+      const t = i * 0.032;
+      const px = basis.launchOrigin.x + launchVel.x * t;
+      const py = basis.launchOrigin.y + launchVel.y * t + 0.5 * GRAVITY_Y * t * t;
+      const pz = basis.launchOrigin.z + launchVel.z * t;
+
+      // Check proximity to placed blocks so dynamite bursts accurately against tall builds
+      let hitBlock = false;
+      for (const ent of blockEntitiesRef.current.values()) {
+        const d = Math.hypot(
+          px - ent.body.position.x,
+          py - ent.body.position.y,
+          pz - ent.body.position.z,
+        );
+        if (d < 0.42) {
+          impactPos.set(px, py, pz);
+          hitBlock = true;
+          break;
+        }
+      }
+      if (hitBlock) break;
+
+      if (py <= 0.44) {
+        impactPos.set(px, 0.44, pz);
+        break;
+      }
+      impactPos.set(px, Math.max(0.44, py), pz);
+    }
+
+    const affectedIds: string[] = [];
+    for (const [id, ent] of blockEntitiesRef.current.entries()) {
+      const d = Math.hypot(
+        impactPos.x - ent.body.position.x,
+        impactPos.y - ent.body.position.y,
+        impactPos.z - ent.body.position.z,
+      );
+      if (d <= DYNAMITE_BLAST_RADIUS) {
+        affectedIds.push(id);
+      }
+    }
+
+    return { impactPos, affectedIds };
+  };
+
+  // Execute Confirmed Dynamite Throw OR Precision Quadcopter Drone Delivery
+  const executeConfirmedDynamite = async () => {
+    const pending = pendingDynamiteConfirm;
+    if (!pending) return;
+    setPendingDynamiteConfirm(null);
+
+    const cfg = liveConfigRef.current;
+    if ((cfg.team.materials.dynamite ?? 0) <= 0) {
+      showToast('Динамит закончился! Докупите в магазине.');
+      return;
+    }
+
+    setLocalLockBusy(true);
+    const lockAcquired = await onAcquireDynamiteLock(cfg.team.id, {
+      mode: pending.mode,
+      targetBlockIds: pending.targetBlockIds,
+      targetPos: pending.targetPos,
+      radius: pending.mode === 'throw' ? DYNAMITE_BLAST_RADIUS : 0.4,
+      durationMs: pending.mode === 'throw' ? 2800 : 3200,
+    });
+
+    if (!lockAcquired) {
+      setLocalLockBusy(false);
+      showToast('Другой игрок уже устанавливает динамит. Подождите.');
+      return;
+    }
+
+    const targetVec = new THREE.Vector3(...pending.targetPos);
+
+    if (pending.mode === 'throw') {
+      const velVec = pending.launchVel
+        ? new THREE.Vector3(...pending.launchVel)
+        : computeLaunchVelocity(manualPower / 100, manualSteerDeg, manualPitchOffset, throwArc);
+
+      const dist = cfg.myBasis.launchOrigin.distanceTo(targetVec);
+      const flightMs = THREE.MathUtils.clamp((dist / Math.max(1.8, velVec.length())) * 880, 480, 950);
+
+      soundEngine.playLaunch(0.75);
+      throwAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        durationMs: flightMs,
+        origin: cfg.myBasis.launchOrigin.clone(),
+        vel: velVec,
+        targetPos: targetVec,
+        exploded: false,
+        onDone: async () => {
+          try {
+            const ok = await onDetonateDynamiteArea(cfg.team.id, pending.targetBlockIds, 'throw');
+            if (ok) {
+              for (const bid of pending.targetBlockIds) {
+                removeEntity(bid);
+              }
+              showToast(
+                pending.targetBlockIds.length > 0
+                  ? `Бросок динамита: удалено блоков — ${pending.targetBlockIds.length}!`
+                  : 'Динамит взорвался, но в радиусе взрыва не было блоков.',
+              );
+            }
+          } finally {
+            await onClearDynamiteLock(cfg.team.id);
+            setLocalLockBusy(false);
+          }
+        },
+      };
+    } else {
+      soundEngine.playDroneDeliver();
+      droneAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        targetPos: targetVec,
+        attached: false,
+        exploded: false,
+        onDone: async () => {
+          try {
+            const ok = await onDetonateDynamiteArea(cfg.team.id, pending.targetBlockIds, 'precision');
+            if (ok) {
+              for (const bid of pending.targetBlockIds) {
+                removeEntity(bid);
+              }
+              showToast('Дрон закрепил заряд и точечно удалил 1 блок! Постройка сохранена.');
+            }
+          } finally {
+            await onClearDynamiteLock(cfg.team.id);
+            setLocalLockBusy(false);
+          }
+        },
+      };
+    }
+  };
+
+  // Execute block launch
   const fireSlingshot = (launchVel: THREE.Vector3, powerPct: number) => {
     const cfg = liveConfigRef.current;
-    if (cfg.isSpectating || !cfg.isMyTurn || cfg.isDynamiteSelected) return;
+    if (cfg.isSpectating || !cfg.isMyTurn || cfg.isDynamiteLocked) return;
+
+    if (cfg.isDynamiteSelected) {
+      if (cfg.dynamiteMode === 'throw') {
+        if ((cfg.team.materials.dynamite ?? 0) <= 0) {
+          showToast('Динамит закончился! Докупите в магазине.');
+          return;
+        }
+        const { impactPos, affectedIds } = predictThrowImpact(launchVel);
+        setPendingDynamiteConfirm({
+          mode: 'throw',
+          targetPos: [impactPos.x, impactPos.y, impactPos.z],
+          targetBlockIds: affectedIds,
+          launchVel: [launchVel.x, launchVel.y, launchVel.z],
+          label: `В радиусе ${DYNAMITE_BLAST_RADIUS} м будет уничтожено блоков: ${affectedIds.length}`,
+        });
+      }
+      return;
+    }
+
     if ((cfg.team.materials[cfg.selectedTool] ?? 0) <= 0) {
       showToast('Запас элемента закончился! Купите в магазине или соберите упавшие.');
       return;
@@ -1579,13 +2242,46 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     onLaunchBlock(newBlock);
   };
 
-  // Pointer Controls: supports BOTH Slingshot Pull-Aim AND Dynamite Single-Block Targeting!
-  const handlePointerDown = async (e: React.PointerEvent<HTMLDivElement>) => {
-    const cfg = liveConfigRef.current;
-    if (cfg.isSpectating) return;
+  // Multi-touch + Desktop Pointer Gestures (Pinch Zoom + 2-Finger Orbit + Right-Drag Orbit + Aim Pull + Precision Dynamite Tap)
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    // Dynamite mode: raycast single misplaced block and remove ONLY that block
-    if (cfg.isDynamiteSelected) {
+    // Multi-touch 2-finger pinch / orbit always takes priority
+    if (pointersRef.current.size === 2) {
+      aimStateRef.current.active = false;
+      setAimHud((prev) => ({ ...prev, active: false }));
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      lastPinchRef.current = {
+        dist: Math.max(10, dist),
+        cx: (pts[0].x + pts[1].x) / 2,
+        cy: (pts[0].y + pts[1].y) / 2,
+      };
+      gestureModeRef.current = 'pinch';
+      return;
+    }
+
+    const cfg = liveConfigRef.current;
+
+    // Right-click OR explicit Camera mode OR Spectating -> Orbit camera smoothly
+    if (e.button === 2 || interactionMode === 'camera' || cfg.isSpectating) {
+      gestureModeRef.current = 'orbit';
+      lastOrbitPosRef.current = { x: e.clientX, y: e.clientY };
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    if (cfg.isDynamiteLocked) {
+      showToast('Установка динамита. Подождите окончания операции.');
+      return;
+    }
+
+    // Precision Dynamite mode: tap/click a single misplaced block
+    if (cfg.isDynamiteSelected && cfg.dynamiteMode === 'precision') {
       const renderer = rendererRef.current;
       const camera = cameraRef.current;
       if (!renderer || !camera) return;
@@ -1606,16 +2302,18 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         let obj: THREE.Object3D | null = hits[0].object;
         while (obj && !obj.userData.blockId) obj = obj.parent;
         const targetId = obj?.userData.blockId as string | undefined;
-        if (targetId) {
-          const ok = await onDetonateDynamite(cfg.team.id, targetId);
-          if (ok) {
-            removeEntity(targetId);
-            soundEngine.playDynamite();
-            showToast('Динамит точечно удалил 1 блок! Постройка сохранена.');
-          }
+        const ent = targetId ? blockEntitiesRef.current.get(targetId) : undefined;
+        if (targetId && ent) {
+          const elName = ELEMENT_MAP[ent.meta.shapeId]?.name ?? 'Блок';
+          setPendingDynamiteConfirm({
+            mode: 'precision',
+            targetPos: [ent.body.position.x, ent.body.position.y, ent.body.position.z],
+            targetBlockIds: [targetId],
+            label: `Удалить только выбранный элемент: «${elName}»`,
+          });
         }
       } else {
-        showToast('Нажмите на неверный блок на участке, чтобы удалить только его.');
+        showToast('Нажмите на нужный блок, чтобы отправить к нему дрон с динамитом.');
       }
       return;
     }
@@ -1625,10 +2323,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       showToast(`Сейчас ход игрока ${turnMember?.name ?? '...'}`);
       return;
     }
+
     if ((cfg.team.materials[cfg.selectedTool] ?? 0) <= 0) {
-      showToast('Этот элемент закончился! Откройте Магазин или соберите упавшие.');
+      showToast(
+        cfg.isDynamiteSelected
+          ? 'Динамит закончился! Докупите в магазине.'
+          : 'Этот элемент закончился! Откройте Магазин или соберите упавшие.',
+      );
       return;
     }
+
     if (cameraPreset !== 'first_person') {
       setCameraPreset('first_person');
     }
@@ -1636,8 +2340,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
     } catch {
-      // ignore unsupported touch pointer capture
+      // ignore
     }
+    gestureModeRef.current = 'aim';
     aimStateRef.current.active = true;
     aimStateRef.current.startX = e.clientX;
     aimStateRef.current.startY = e.clientY;
@@ -1647,19 +2352,64 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       powerPct: manualPower,
       yawDeg: manualSteerDeg,
       pitchDeg: 30,
-      hitsBlueprint: false,
     });
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!aimStateRef.current.active) return;
+    if (pointersRef.current.has(e.pointerId)) {
+      pointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+
+    if (gestureModeRef.current === 'pinch' && pointersRef.current.size >= 2) {
+      const pts = Array.from(pointersRef.current.values());
+      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+      const cx = (pts[0].x + pts[1].x) / 2;
+      const cy = (pts[0].y + pts[1].y) / 2;
+      const scale = lastPinchRef.current.dist / Math.max(10, dist);
+      cameraOffsetRef.current.zoom = THREE.MathUtils.clamp(
+        cameraOffsetRef.current.zoom * scale,
+        0.58,
+        1.85,
+      );
+      cameraOffsetRef.current.yaw = THREE.MathUtils.clamp(
+        cameraOffsetRef.current.yaw - (cx - lastPinchRef.current.cx) * 0.005,
+        -1.35,
+        1.35,
+      );
+      cameraOffsetRef.current.pitch = THREE.MathUtils.clamp(
+        cameraOffsetRef.current.pitch + (cy - lastPinchRef.current.cy) * 0.004,
+        -0.45,
+        0.75,
+      );
+      lastPinchRef.current = { dist: Math.max(10, dist), cx, cy };
+      return;
+    }
+
+    if (gestureModeRef.current === 'orbit') {
+      const dx = e.clientX - lastOrbitPosRef.current.x;
+      const dy = e.clientY - lastOrbitPosRef.current.y;
+      lastOrbitPosRef.current = { x: e.clientX, y: e.clientY };
+      cameraOffsetRef.current.yaw = THREE.MathUtils.clamp(
+        cameraOffsetRef.current.yaw - dx * 0.006,
+        -1.35,
+        1.35,
+      );
+      cameraOffsetRef.current.pitch = THREE.MathUtils.clamp(
+        cameraOffsetRef.current.pitch + dy * 0.0045,
+        -0.45,
+        0.75,
+      );
+      return;
+    }
+
+    if (gestureModeRef.current !== 'aim' || !aimStateRef.current.active) return;
     const cfg = liveConfigRef.current;
     const basis = cfg.myBasis;
     const dx = e.clientX - aimStateRef.current.startX;
     const dy = e.clientY - aimStateRef.current.startY;
 
-    const pullRight = THREE.MathUtils.clamp(dx / 120, -1.25, 1.25);
-    const pullDown = THREE.MathUtils.clamp(dy / 115, 0.05, 1.45);
+    const pullRight = THREE.MathUtils.clamp(dx / 115, -1.25, 1.25);
+    const pullDown = THREE.MathUtils.clamp(dy / 110, 0.05, 1.45);
     const powerNorm = THREE.MathUtils.clamp((pullDown - 0.05) / 1.4, 0.14, 1);
 
     aimStateRef.current.pullPos
@@ -1682,22 +2432,53 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       powerPct: Math.round(powerNorm * 100),
       yawDeg: Math.round(steerDeg),
       pitchDeg,
-      hitsBlueprint: false,
     });
   };
 
-  const handlePointerUp = () => {
-    if (!aimStateRef.current.active) return;
-    const { powerPct, launchVel } = aimStateRef.current;
-    aimStateRef.current.active = false;
-    setAimHud((prev) => ({ ...prev, active: false }));
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    pointersRef.current.delete(e.pointerId);
 
-    if (powerPct < 15) return;
-    fireSlingshot(launchVel, powerPct);
+    if (gestureModeRef.current === 'pinch') {
+      if (pointersRef.current.size < 2) {
+        gestureModeRef.current = 'none';
+      }
+      return;
+    }
+
+    if (gestureModeRef.current === 'orbit') {
+      gestureModeRef.current = 'none';
+      return;
+    }
+
+    if (gestureModeRef.current === 'aim' && aimStateRef.current.active) {
+      const { powerPct, launchVel } = aimStateRef.current;
+      aimStateRef.current.active = false;
+      gestureModeRef.current = 'none';
+      setAimHud((prev) => ({ ...prev, active: false }));
+
+      if (powerPct < 15) return;
+      fireSlingshot(launchVel, powerPct);
+    }
+  };
+
+  const handleWheelZoom = (e: React.WheelEvent<HTMLDivElement>) => {
+    const delta = e.deltaY > 0 ? 1.07 : 0.93;
+    cameraOffsetRef.current.zoom = THREE.MathUtils.clamp(
+      cameraOffsetRef.current.zoom * delta,
+      0.58,
+      1.85,
+    );
+  };
+
+  const handleResetCamera = () => {
+    cameraOffsetRef.current = { yaw: 0, pitch: 0, zoom: 1 };
+    setCameraPreset('first_person');
+    setInteractionMode('aim');
+    showToast('Камера сброшена на рогатку');
   };
 
   const handleReclaimAllFallen = () => {
-    if (fallenBlockIds.length === 0) return;
+    if (fallenBlockIds.length === 0 || isDynamiteLocked) return;
     for (const id of fallenBlockIds) {
       const ent = blockEntitiesRef.current.get(id);
       if (ent) {
@@ -1743,7 +2524,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
   if (webglFailed) {
     return (
-      <div className="min-h-screen w-full bg-gradient-to-b from-[#77C6FA] to-[#58BA48] flex items-center justify-center p-6">
+      <div className="min-h-[100dvh] w-full bg-gradient-to-b from-[#77C6FA] to-[#58BA48] flex items-center justify-center p-6">
         <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-4">
           <h2 className="font-display text-xl font-black text-[#2E1065]">
             3D-графика временно недоступна
@@ -1763,184 +2544,256 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   }
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden select-none">
-      {/* 3D WebGL Viewport */}
+    <div className="relative h-[100dvh] w-screen overflow-hidden select-none">
+      {/* 3D WebGL Viewport with touch gestures */}
       <div
         ref={mountRef}
+        onContextMenu={(e) => e.preventDefault()}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
+        onWheel={handleWheelZoom}
         className={`absolute inset-0 z-0 game-canvas-surface touch-none ${
-          isDynamiteSelected ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+          interactionMode === 'camera'
+            ? 'cursor-move'
+            : isDynamiteSelected && dynamiteMode === 'precision'
+              ? 'cursor-crosshair'
+              : 'cursor-grab active:cursor-grabbing'
         }`}
       />
 
-      {/* Toast */}
+      {/* Compact Non-Blocking Toast */}
       {toast && (
-        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 px-5 py-2.5 rounded-2xl bg-[#7548E8] text-white font-display font-bold text-sm shadow-[0_4px_0_#4F25B8] pointer-events-none text-center max-w-md">
+        <div className="fixed top-16 sm:top-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-2xl bg-[#7548E8] text-white font-display font-bold text-xs sm:text-sm shadow-[0_4px_0_#4F25B8] pointer-events-none text-center max-w-[90vw] sm:max-w-md">
           {toast}
         </div>
       )}
 
-      {/* TOP COMPACT HUD */}
-      <header className="relative z-10 px-3 sm:px-5 pt-3 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-        <div className="flex flex-wrap items-center gap-2 pointer-events-auto">
+      {/* TEAM-WIDE DYNAMITE LOCK BANNER */}
+      {isDynamiteLocked && (
+        <div className="fixed top-24 sm:top-28 left-1/2 -translate-x-1/2 z-40 px-4 py-2.5 rounded-2xl bg-[#D95B4D] border-2 border-white text-white shadow-[0_5px_0_#9E2F23] flex items-center gap-2.5 max-w-[92vw] pointer-events-auto animate-pulse">
+          <Lock className="w-4 h-4 shrink-0" />
+          <div className="text-left">
+            <div className="font-display font-black text-xs sm:text-sm leading-tight">
+              Установка динамита. Подождите
+            </div>
+            {team.dynamiteLock?.actorName && (
+              <div className="text-[10px] sm:text-[11px] text-white/90 font-semibold">
+                {team.dynamiteLock.mode === 'precision'
+                  ? `Дрон игрока ${team.dynamiteLock.actorName} крепит заряд...`
+                  : `Бросок динамита (${team.dynamiteLock.actorName})...`}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* TOP COMPACT RESPONSIVE HUD (Always leaves center 3D scene open) */}
+      <header className="relative z-10 px-2 sm:px-4 pt-[max(0.5rem,env(safe-area-inset-top))] flex flex-wrap items-center justify-between gap-1.5 sm:gap-2 pointer-events-none">
+        <div className="flex flex-wrap items-center gap-1.5 pointer-events-auto">
           <button
             onClick={onBackToMenu}
-            className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
+            aria-label="Вернуться в меню"
+            className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_3px_0_rgba(117,72,232,0.2)] cursor-pointer"
           >
             <ArrowLeft className="w-4 h-4" />
             <span className="hidden sm:inline">Меню</span>
           </button>
 
-          <div className="h-10 px-3.5 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white flex items-center gap-2.5 shadow-[0_4px_0_rgba(117,72,232,0.2)]">
+          <div className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white flex items-center gap-2 shadow-[0_3px_0_rgba(117,72,232,0.2)]">
             <span
-              className="w-3.5 h-3.5 rounded-full shrink-0 border border-black/15"
+              className="w-3 h-3 rounded-full shrink-0 border border-black/15"
               style={{ backgroundColor: team.color }}
             />
-            <span className="font-display font-extrabold text-xs sm:text-sm text-[#2E1065] truncate max-w-[120px] sm:max-w-[180px]">
+            <span className="font-display font-extrabold text-xs text-[#2E1065] truncate max-w-[95px] sm:max-w-[160px]">
               {team.name}
             </span>
-            <span className="font-mono text-xs font-extrabold text-[#7548E8] tabular-nums">
-              {houseProgressPct}%
+            <span className="font-mono text-[11px] font-black text-[#7548E8] tabular-nums">
+              {myMember ? myMember.score : player.points} б.
             </span>
           </div>
 
-          {/* Personal & Team Points Badge */}
-          <div className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white flex items-center gap-2 shadow-[0_4px_0_rgba(117,72,232,0.18)]">
-            <span className="text-[11px] font-bold text-slate-600">Баллы:</span>
-            <span className="font-mono text-xs font-black text-[#7548E8] tabular-nums">
-              {myMember ? myMember.score : player.points}
-            </span>
-            <span className="text-slate-300">|</span>
-            <span className="font-mono text-xs font-extrabold text-[#2E1065] tabular-nums">
-              Команда: {team.score}
-            </span>
-          </div>
-
-          {/* Build Mode & Turn Indicator */}
-          {!isSpectating && (
-            <div className="h-10 px-2.5 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white flex items-center gap-2 shadow-[0_4px_0_rgba(117,72,232,0.18)]">
-              {isCaptain ? (
-                <button
-                  onClick={() =>
-                    onSetBuildMode(team.id, team.buildMode === 'free' ? 'turn_based' : 'free')
-                  }
-                  title="Переключить режим строительства команды"
-                  className="font-display text-xs font-extrabold text-[#7548E8] hover:underline cursor-pointer"
-                >
-                  {team.buildMode === 'turn_based' ? 'Режим: По очереди' : 'Режим: Свободный'}
-                </button>
-              ) : (
-                <span className="font-display text-xs font-extrabold text-[#2E1065]">
-                  {team.buildMode === 'turn_based' ? 'По очереди' : 'Свободный'}
-                </span>
-              )}
-              {team.buildMode === 'turn_based' && (
-                <span
-                  className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold ${
-                    isMyTurn ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-amber-100 text-[#92400E]'
-                  }`}
-                >
-                  {isMyTurn ? 'Ваш ход!' : `Ход: ${turnMember?.name ?? '...'}`}
-                </span>
-              )}
+          {!isSpectating && team.buildMode === 'turn_based' && (
+            <div className="min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white flex items-center gap-1.5 shadow-[0_3px_0_rgba(117,72,232,0.18)]">
+              <span
+                className={`px-2 py-0.5 rounded-lg text-[11px] font-extrabold ${
+                  isMyTurn ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-amber-100 text-[#92400E]'
+                }`}
+              >
+                {isMyTurn ? 'Ваш ход!' : `Ход: ${turnMember?.name ?? '...'}`}
+              </span>
             </div>
           )}
 
-          {/* Active Timer Pill */}
           {team.timer?.active && (
             <div
-              className={`h-10 px-3 rounded-2xl border-2 border-white font-mono text-xs font-black flex items-center gap-1.5 shadow-[0_4px_0_rgba(0,0,0,0.15)] tabular-nums ${
-                timerSecondsLeft <= 15
-                  ? 'bg-[#D95B4D] text-white'
-                  : 'bg-[#FFB83D] text-[#3B1805]'
+              className={`min-h-[40px] h-10 px-2.5 rounded-2xl border-2 border-white font-mono text-xs font-black flex items-center gap-1 shadow-[0_3px_0_rgba(0,0,0,0.15)] tabular-nums ${
+                timerSecondsLeft <= 15 ? 'bg-[#D95B4D] text-white' : 'bg-[#FFB83D] text-[#3B1805]'
               }`}
             >
-              <Clock className="w-4 h-4" />
+              <Clock className="w-3.5 h-3.5" />
               <span>
-                {Math.floor(timerSecondsLeft / 60)}:
-                {String(timerSecondsLeft % 60).padStart(2, '0')}
+                {Math.floor(timerSecondsLeft / 60)}:{String(timerSecondsLeft % 60).padStart(2, '0')}
               </span>
             </div>
           )}
 
           {isSpectating && (
-            <div className="h-10 px-3 rounded-2xl bg-[#48C9D8] border-2 border-white text-[#161038] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_#208C9B]">
+            <div className="min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#48C9D8] border-2 border-white text-[#161038] font-display font-extrabold text-xs flex items-center gap-1">
               <Eye className="w-4 h-4" />
-              <span>Режим гостя</span>
+              <span>Гость</span>
             </div>
           )}
         </div>
 
-        {/* Right Actions */}
+        {/* Right Compact Action Cluster */}
         <div className="flex flex-wrap items-center gap-1.5 pointer-events-auto">
-          {/* Camera Switcher */}
-          <div className="hidden lg:flex items-center gap-1 p-1 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white shadow-[0_4px_0_rgba(117,72,232,0.18)]">
+          {/* Touch / Desktop Camera Switcher & Aim/Orbit toggle */}
+          <div className="flex items-center gap-1 p-1 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white shadow-[0_3px_0_rgba(117,72,232,0.18)]">
+            <button
+              onClick={() => setInteractionMode((m) => (m === 'aim' ? 'camera' : 'aim'))}
+              title={interactionMode === 'aim' ? 'Переключить в режим вращения камеры' : 'Вернуться к рогатке'}
+              className={`min-h-[30px] px-2 py-1 rounded-xl font-display text-[11px] font-extrabold flex items-center gap-1 cursor-pointer ${
+                interactionMode === 'camera' ? 'bg-[#48C9D8] text-[#161038]' : 'bg-white text-[#7548E8]'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">{interactionMode === 'camera' ? 'Обзор' : 'Рогатка'}</span>
+            </button>
+
             {(['first_person', 'side', 'top'] as CameraPreset[]).map((p) => (
               <button
                 key={p}
                 onClick={() => setCameraPreset(p)}
-                className={`px-2.5 py-1 rounded-xl font-display text-xs font-extrabold cursor-pointer ${
+                className={`min-h-[30px] px-2 py-1 rounded-xl font-display text-[11px] font-extrabold cursor-pointer ${
                   cameraPreset === p ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
                 }`}
               >
-                {p === 'first_person' ? 'Рогатка' : p === 'side' ? 'Сбоку' : 'Сверху'}
+                {p === 'first_person' ? 'Вид' : p === 'side' ? 'Сбоку' : 'Сверху'}
               </button>
             ))}
+
+            <button
+              onClick={handleResetCamera}
+              title="Сброс камеры"
+              aria-label="Сброс камеры"
+              className="min-h-[30px] px-1.5 py-1 rounded-xl text-[#7548E8] hover:bg-white cursor-pointer"
+            >
+              <Camera className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          {/* Toggleable Blueprint / Project Progress Chip (replaces giant always-open right card) */}
+          <button
+            onClick={() => setProjectPanelOpen((v) => !v)}
+            className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
+          >
+            <Layers className="w-4 h-4" />
+            <span className="tabular-nums">{houseProgressPct}%</span>
+            {fallenBlockIds.length > 0 && !isSpectating && (
+              <span className="px-1.5 py-0.5 rounded-full bg-[#FFB83D] text-[#3B1805] text-[10px] font-black">
+                +{fallenBlockIds.length}
+              </span>
+            )}
+          </button>
+
+          {/* Audio Mute + Volume Popover Toggle */}
+          <div className="relative">
+            <button
+              onClick={() => setAudioPopoverOpen((v) => !v)}
+              title="Громкость звука"
+              aria-label="Громкость звука"
+              className={`min-h-[40px] h-10 w-10 rounded-2xl border-2 border-white flex items-center justify-center shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer ${
+                soundMuted ? 'bg-[#777B87] text-white' : 'bg-[#F5E8D0]/[0.94] text-[#7548E8]'
+              }`}
+            >
+              {soundMuted || soundVolume === 0 ? (
+                <VolumeX className="w-4 h-4" />
+              ) : (
+                <Volume2 className="w-4 h-4" />
+              )}
+            </button>
+
+            {audioPopoverOpen && (
+              <div className="absolute right-0 top-12 z-40 w-56 bg-[#F5E8D0] border-2 border-white rounded-2xl p-3 shadow-xl space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-display font-extrabold text-xs text-[#2E1065]">
+                    Громкость: {soundMuted ? 'Выкл' : `${soundVolume}%`}
+                  </span>
+                  <button
+                    onClick={() => soundEngine.setMuted(!soundMuted)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                      soundMuted ? 'bg-[#7548E8] text-white' : 'bg-[#B7F542] text-[#7548E8]'
+                    }`}
+                  >
+                    {soundMuted ? 'Включить' : 'Без звука'}
+                  </button>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={soundMuted ? 0 : soundVolume}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    if (val > 0 && soundMuted) soundEngine.setMuted(false);
+                    soundEngine.setVolume(val / 100);
+                  }}
+                  className="w-full accent-[#7548E8] cursor-pointer"
+                />
+              </div>
+            )}
           </div>
 
           {!isSpectating && (
-            <>
-              <button
-                onClick={() => setBlueprintModalOpen(true)}
-                className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.18)] cursor-pointer"
-              >
-                <Layers className="w-4 h-4" />
-                <span className="hidden sm:inline">Чертёж</span>
-              </button>
+            <button
+              onClick={() => setShopOpen(true)}
+              title="Магазин"
+              className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] border-2 border-white text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1 shadow-[0_3px_0_#C97C10] cursor-pointer"
+            >
+              <ShoppingBag className="w-4 h-4" />
+              <span className="hidden md:inline">Магазин</span>
+            </button>
+          )}
 
-              <button
-                onClick={() => setShopOpen(true)}
-                className="h-10 px-3 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] border-2 border-white text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_#C97C10] cursor-pointer"
-              >
-                <ShoppingBag className="w-4 h-4" />
-                <span className="hidden sm:inline">Магазин</span>
-              </button>
-
-              {isCaptain && (
-                <button
-                  onClick={() => setTimerModalOpen(true)}
-                  title="Запустить таймер для этапа"
-                  className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#2E1065] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.18)] cursor-pointer"
-                >
-                  <Clock className="w-4 h-4 text-[#D95B4D]" />
-                  <span className="hidden xl:inline">Таймер</span>
-                </button>
-              )}
-            </>
+          {!isSpectating && isCaptain && (
+            <button
+              onClick={() => {
+                setCaptainActionStep('menu');
+                setResetNextBlueprint('free');
+                setCaptainProjectModalOpen(true);
+              }}
+              title="Управление проектом и командой (капитан)"
+              className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
+            >
+              <Sliders className="w-4 h-4" />
+              <span className="hidden lg:inline">Проект</span>
+            </button>
           )}
 
           <button
             onClick={() => setScoreLogsOpen(true)}
-            title="История начисления и списания баллов"
-            className="h-10 w-10 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] flex items-center justify-center shadow-[0_4px_0_rgba(117,72,232,0.18)] cursor-pointer"
+            title="История баллов"
+            aria-label="История баллов"
+            className="hidden sm:flex min-h-[40px] h-10 w-10 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] items-center justify-center shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
           >
             <History className="w-4 h-4" />
           </button>
 
           <button
             onClick={onOpenCityMap}
-            className="h-10 px-3 rounded-2xl bg-[#48C9D8] hover:bg-[#5DD5E3] border-2 border-white text-[#161038] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_#208C9B] cursor-pointer"
+            title="Карта города"
+            className="min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#48C9D8] hover:bg-[#5DD5E3] border-2 border-white text-[#161038] font-display font-extrabold text-xs flex items-center gap-1 shadow-[0_3px_0_#208C9B] cursor-pointer"
           >
             <MapIcon className="w-4 h-4" />
-            <span className="hidden sm:inline">Город</span>
+            <span className="hidden xl:inline">Город</span>
           </button>
 
           <button
             onClick={onOpenTeams}
-            className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white text-[#7548E8] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.18)] cursor-pointer"
+            title="Команда"
+            className="hidden md:flex min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white text-[#7548E8] font-display font-extrabold text-xs items-center gap-1 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
           >
             <Users className="w-4 h-4" />
             <span>{team.members.length}/{team.slingshotSlots.length}</span>
@@ -1953,18 +2806,19 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 soundEngine.playChime();
                 showToast('Дом добавлен в историю города! +200 очков');
               }}
-              className="h-10 px-3 rounded-2xl bg-[#B7F542] hover:bg-[#CAFA66] border-2 border-white text-[#7548E8] font-display font-black text-xs flex items-center gap-1.5 shadow-[0_4px_0_#7EB81B] cursor-pointer"
+              title="Сдать дом"
+              className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#B7F542] hover:bg-[#CAFA66] border-2 border-white text-[#7548E8] font-display font-black text-xs flex items-center gap-1 shadow-[0_3px_0_#7EB81B] cursor-pointer"
             >
               <Check className="w-4 h-4" />
-              <span className="hidden sm:inline">Сдать дом</span>
+              <span className="hidden md:inline">Сдать</span>
             </button>
           )}
 
           {isSpectating && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               <button
                 onClick={() => onLikeTeam(team.id)}
-                className={`h-10 px-3 rounded-2xl border-2 border-white font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
+                className={`min-h-[40px] h-10 px-2.5 rounded-2xl border-2 border-white font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer ${
                   liked ? 'bg-[#D95B4D] text-white' : 'bg-[#F5E8D0] text-[#D95B4D]'
                 }`}
               >
@@ -1973,7 +2827,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               </button>
               <button
                 onClick={() => onVoteTeam(team.id)}
-                className={`h-10 px-3 rounded-2xl border-2 border-white font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer ${
+                className={`min-h-[40px] h-10 px-2.5 rounded-2xl border-2 border-white font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer ${
                   voted ? 'bg-[#B7F542] text-[#7548E8]' : 'bg-[#F5E8D0] text-[#7548E8]'
                 }`}
               >
@@ -1985,69 +2839,66 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
           <button
             onClick={() => setChatOpen((v) => !v)}
-            className="h-10 w-10 rounded-2xl bg-[#7548E8] border-2 border-white text-white flex items-center justify-center shadow-[0_4px_0_#4C24B5] cursor-pointer"
+            aria-label="Открыть чат"
+            className="min-h-[40px] h-10 w-10 rounded-2xl bg-[#7548E8] border-2 border-white text-white flex items-center justify-center shadow-[0_3px_0_#4C24B5] cursor-pointer"
           >
             <MessageSquare className="w-4 h-4" />
           </button>
         </div>
       </header>
 
-      {/* SECOND ROW: Aim Telemetry + Blueprint Progress Card */}
-      <div className="relative z-10 px-3 sm:px-5 pt-2.5 flex justify-between items-start gap-3 pointer-events-none">
-        <div className="flex flex-col items-start gap-2">
-          {isDynamiteSelected && !isSpectating ? (
-            <div className="bg-[#D95B4D] border-2 border-white text-white px-4 py-2 rounded-2xl font-display text-xs font-extrabold shadow-[0_5px_0_#9E2F23] flex items-center gap-2">
-              <Bomb className="w-4 h-4" />
-              <span>Режим динамита: нажмите на 1 неверный блок, чтобы убрать только его!</span>
-            </div>
-          ) : aimHud.active ? (
-            <div className="bg-[#7548E8] border-2 border-white text-white px-4 py-2 rounded-2xl font-mono text-xs font-extrabold shadow-[0_5px_0_#4C24B5] flex items-center gap-4 tabular-nums">
-              <span>СИЛА: {aimHud.powerPct}%</span>
-              <span>УГОЛ: {aimHud.pitchDeg}°</span>
-              <span>КУРС: {aimHud.yawDeg}°</span>
-            </div>
-          ) : (
-            team.blocks.length === 0 &&
-            !isSpectating && (
-              <div className="bg-[#F5E8D0]/[0.95] border-2 border-white text-[#2E1065] px-3.5 py-2 rounded-2xl text-xs font-extrabold shadow-[0_4px_0_rgba(117,72,232,0.18)] max-w-[300px]">
-                Ваша позиция: {mySlingshotSlot.label}. Потяните экран или настройте угол снизу и запустите блок по чертежу!
-              </div>
-            )
-          )}
-        </div>
+      {/* MINIMAL TELEMETRY ONLY WHEN AIMING OR USING DYNAMITE */}
+      <div className="relative z-10 px-3 sm:px-5 pt-2 flex justify-start pointer-events-none">
+        {aimHud.active && !isDynamiteLocked && (
+          <div className="bg-[#7548E8]/95 border-2 border-white text-white px-3.5 py-1.5 rounded-2xl font-mono text-xs font-extrabold shadow-[0_4px_0_#4C24B5] flex items-center gap-3 tabular-nums">
+            <span>СИЛА: {aimHud.powerPct}%</span>
+            <span>УГОЛ: {aimHud.pitchDeg}°</span>
+            <span>КУРС: {aimHud.yawDeg}°</span>
+          </div>
+        )}
+        {!aimHud.active && isDynamiteSelected && !isSpectating && !isDynamiteLocked && (
+          <div className="bg-[#D95B4D]/95 border-2 border-white text-white px-3.5 py-1.5 rounded-2xl font-display text-xs font-extrabold shadow-[0_4px_0_#9E2F23] flex items-center gap-2 pointer-events-auto max-w-[92vw]">
+            <Bomb className="w-4 h-4 shrink-0" />
+            <span>
+              {dynamiteMode === 'throw'
+                ? 'Динамит (Бросок): наведите рогатку и бросьте — разрушит блоки в красном круге.'
+                : 'Динамит (Точечно): нажмите на 1 неверный блок — дрон удалит только его.'}
+            </span>
+          </div>
+        )}
+      </div>
 
-        {/* Right Side: Blueprint & Milestones Card */}
-        <div className="bg-[#F5E8D0]/[0.93] border-2 border-white rounded-2xl p-2.5 w-[248px] shadow-[0_4px_0_rgba(117,72,232,0.15)] pointer-events-auto space-y-2">
+      {/* ON-DEMAND COLLAPSIBLE BLUEPRINT & RECLAIM POPOVER (Zero plot overlap when closed!) */}
+      {projectPanelOpen && (
+        <div className="fixed right-3 sm:right-5 top-16 z-30 bg-[#F5E8D0]/[0.97] border-2 border-white rounded-3xl p-3.5 w-[280px] max-w-[90vw] shadow-2xl space-y-2.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-display text-[11px] font-black text-[#7548E8] uppercase truncate">
+            <span className="font-display text-xs font-black text-[#7548E8] uppercase truncate">
               {activeBlueprint.name}
             </span>
             <button
-              onClick={() => setBlueprintVisible((v) => !v)}
-              className="text-[10px] font-extrabold text-[#2E1065] bg-white px-2 py-0.5 rounded-lg cursor-pointer"
+              onClick={() => setProjectPanelOpen(false)}
+              className="p-1 rounded-lg bg-white text-[#7548E8] cursor-pointer"
+              aria-label="Закрыть панель чертежа"
             >
-              {blueprintVisible ? 'Скрыть 3D' : 'Показать 3D'}
+              <X className="w-4 h-4" />
             </button>
           </div>
 
           {blueprintProgress.total > 0 ? (
             <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[11px] font-bold text-[#2E1065] tabular-nums">
+              <div className="flex items-center justify-between text-xs font-bold text-[#2E1065] tabular-nums">
                 <span>{STAGE_TITLES[blueprintProgress.activeStage]}</span>
                 <span>
                   {blueprintProgress.filled}/{blueprintProgress.total}
                 </span>
               </div>
-              <div className="w-full h-2 bg-white rounded-full overflow-hidden border border-[#7548E8]/20">
-                <div
-                  className="h-full bg-[#B7F542]"
-                  style={{ width: `${houseProgressPct}%` }}
-                />
+              <div className="w-full h-2.5 bg-white rounded-full overflow-hidden border border-[#7548E8]/20">
+                <div className="h-full bg-[#B7F542]" style={{ width: `${houseProgressPct}%` }} />
               </div>
               {blueprintProgress.nextSlot && !isSpectating && (
                 <button
                   onClick={handleLoadNextBlueprintSlot}
-                  className="w-full py-1.5 px-2.5 rounded-xl bg-[#7548E8] hover:bg-[#6638DB] text-white font-display font-extrabold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="w-full py-2 px-3 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <Crosshair className="w-3.5 h-3.5 text-[#B7F542]" />
                   <span className="truncate">Зарядить: {blueprintProgress.nextSlot.label}</span>
@@ -2059,14 +2910,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               {milestones.slice(0, 4).map((ms) => (
                 <div
                   key={ms.id}
-                  className={`text-[11px] flex items-center gap-1.5 ${
+                  className={`text-xs flex items-center gap-1.5 ${
                     ms.completed ? 'font-extrabold text-emerald-800' : 'font-semibold text-slate-600'
                   }`}
                 >
                   <Award
-                    className={`w-3.5 h-3.5 shrink-0 ${
-                      ms.completed ? 'text-emerald-600' : 'text-slate-400'
-                    }`}
+                    className={`w-3.5 h-3.5 shrink-0 ${ms.completed ? 'text-emerald-600' : 'text-slate-400'}`}
                   />
                   <span className="truncate">{ms.title}</span>
                 </div>
@@ -2074,29 +2923,71 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             </div>
           )}
 
-          <div className="pt-1.5 border-t border-[#7548E8]/15 flex items-center justify-between text-[11px] font-bold text-[#7548E8]">
+          <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[#7548E8]/15">
+            <button
+              onClick={() => setBlueprintVisible((v) => !v)}
+              className="flex-1 py-1.5 px-2 rounded-xl bg-white text-[11px] font-extrabold text-[#2E1065] cursor-pointer"
+            >
+              {blueprintVisible ? 'Скрыть 3D-сетку' : 'Показать 3D-сетку'}
+            </button>
+            {!isSpectating && (
+              <button
+                onClick={() => {
+                  setProjectPanelOpen(false);
+                  setBlueprintModalOpen(true);
+                }}
+                className="flex-1 py-1.5 px-2 rounded-xl bg-[#7548E8]/10 text-[11px] font-extrabold text-[#7548E8] cursor-pointer"
+              >
+                Сменить чертёж
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] font-bold text-[#7548E8]">
             <span className="flex items-center gap-1">
               <Magnet className="w-3.5 h-3.5 text-[#48C9D8]" />
-              <span>Сцепка</span>
+              <span>Сцепка: {magnetLinksCount}</span>
             </span>
-            <span className="font-mono font-extrabold tabular-nums">{magnetLinksCount} связей</span>
+            {!isSpectating && isCaptain && (
+              <button
+                onClick={() => {
+                  setProjectPanelOpen(false);
+                  setTimerModalOpen(true);
+                }}
+                className="text-[11px] font-extrabold text-[#D95B4D] hover:underline cursor-pointer"
+              >
+                Таймер этапа
+              </button>
+            )}
           </div>
+
+          {!isSpectating && isCaptain && (
+            <button
+              onClick={() =>
+                onSetBuildMode(team.id, team.buildMode === 'free' ? 'turn_based' : 'free')
+              }
+              className="w-full py-1.5 px-2.5 rounded-xl bg-white text-[11px] font-extrabold text-[#7548E8] cursor-pointer"
+            >
+              Режим: {team.buildMode === 'turn_based' ? 'По очереди (сменить)' : 'Свободный (сменить)'}
+            </button>
+          )}
 
           {!isSpectating && fallenBlockIds.length > 0 && (
             <button
+              disabled={isDynamiteLocked}
               onClick={handleReclaimAllFallen}
-              className="w-full py-1.5 px-2.5 rounded-xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-extrabold text-[11px] flex items-center justify-center gap-1.5 shadow-[0_3px_0_#C97C10] cursor-pointer"
+              className="w-full py-2 px-3 rounded-xl bg-[#FFB83D] hover:bg-[#FFCA63] disabled:opacity-50 text-[#3B1805] font-display font-extrabold text-xs flex items-center justify-center gap-1.5 shadow-[0_3px_0_#C97C10] cursor-pointer"
             >
-              <RefreshCw className="w-3 h-3" />
+              <RefreshCw className="w-3.5 h-3.5" />
               <span>Вернуть упавшие ({fallenBlockIds.length})</span>
             </button>
           )}
         </div>
-      </div>
+      )}
 
       {/* CHAT DRAWER */}
       {chatOpen && (
-        <aside className="fixed right-3 sm:right-5 top-16 bottom-44 w-80 max-w-[90vw] z-30 bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl shadow-[0_8px_0_rgba(117,72,232,0.25)] flex flex-col overflow-hidden">
+        <aside className="fixed right-3 sm:right-5 top-16 bottom-36 w-80 max-w-[90vw] z-30 bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl shadow-[0_8px_0_rgba(117,72,232,0.25)] flex flex-col overflow-hidden">
           <div className="p-2.5 bg-[#7548E8] flex items-center justify-between gap-2">
             <div className="flex gap-1 bg-white/15 p-1 rounded-xl flex-1">
               <button
@@ -2149,7 +3040,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               onChange={(e) => setChatInput(e.target.value)}
               maxLength={240}
               placeholder="Написать сообщение..."
-              className="flex-1 px-3 py-2 rounded-xl bg-white text-xs font-semibold focus:outline-none"
+              className="flex-1 px-3 py-2 rounded-xl bg-white text-base sm:text-xs font-semibold focus:outline-none"
             />
             <button type="submit" className="p-2 rounded-xl bg-[#7548E8] text-white cursor-pointer">
               <Send className="w-4 h-4" />
@@ -2158,119 +3049,217 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         </aside>
       )}
 
-      {/* BOTTOM SLINGSHOT CONTROLS, TRAJECTORY ARCS & INVENTORY DOCK */}
+      {/* BOTTOM SLINGSHOT & DYNAMITE DOCK (Mobile-friendly, collapsible, never covers build plot) */}
       {!isSpectating && (
-        <div className="fixed bottom-2.5 inset-x-3 sm:inset-x-5 z-20 flex flex-col items-center pointer-events-none">
+        <div className="fixed bottom-[max(0.45rem,env(safe-area-inset-bottom))] inset-x-2 sm:inset-x-5 z-20 flex flex-col items-center pointer-events-none">
           <div className="w-full max-w-[1140px] pointer-events-auto">
-            <div className="flex justify-center mb-1">
+            <div className="flex items-center justify-center gap-2 mb-1">
               <button
                 onClick={() => setInventoryOpen((o) => !o)}
-                className="px-4 py-1 rounded-t-2xl bg-[#F5E8D0]/[0.95] border-2 border-b-0 border-white font-display text-[11px] font-extrabold text-[#7548E8] cursor-pointer"
+                className="min-h-[34px] px-4 py-1 rounded-t-2xl bg-[#F5E8D0]/[0.95] border-2 border-b-0 border-white font-display text-xs font-extrabold text-[#7548E8] cursor-pointer"
               >
                 {inventoryOpen
-                  ? '▾ Скрыть панель рогатки'
-                  : `▴ Рогатка: ${isDynamiteSelected ? DYNAMITE_DEF.name : activeElement.name} (${activeStock} шт.)`}
+                  ? '▾ Скрыть панель'
+                  : `▴ ${isDynamiteSelected ? DYNAMITE_DEF.name : activeElement.name} (${activeStock} шт.)`}
               </button>
+              {!inventoryOpen && !isDynamiteSelected && (
+                <button
+                  onClick={() => {
+                    const vel = computeLaunchVelocity(
+                      manualPower / 100,
+                      manualSteerDeg,
+                      manualPitchOffset,
+                      throwArc,
+                    );
+                    fireSlingshot(vel, manualPower);
+                  }}
+                  disabled={!isMyTurn || activeStock <= 0 || isDynamiteLocked}
+                  className="min-h-[34px] px-4 py-1 rounded-t-2xl bg-[#B7F542] border-2 border-b-0 border-white text-[#7548E8] font-display font-black text-xs cursor-pointer disabled:opacity-50"
+                >
+                  Запуск!
+                </button>
+              )}
             </div>
 
             {inventoryOpen && (
-              <div className="bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-2.5 sm:p-3 shadow-[0_6px_0_rgba(117,72,232,0.22)] space-y-2">
-                {/* Row 1: Fine Aim Controls (Power, Steer, Throw Arc, Magnet, Launch Button) */}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  {/* Arc Presets */}
-                  <div className="flex items-center gap-1 bg-white/90 rounded-xl p-1 border border-[#7548E8]/15">
-                    <span className="text-[11px] font-extrabold text-[#2E1065] px-1.5">
-                      Траектория:
-                    </span>
-                    {(['low', 'medium', 'high'] as ThrowArc[]).map((arc) => (
+              <div className="bg-[#F5E8D0]/[0.96] border-2 border-white rounded-3xl p-2 sm:p-2.5 shadow-[0_6px_0_rgba(117,72,232,0.22)] space-y-2 max-h-[36dvh] overflow-y-auto thin-scroll">
+                {/* Mobile Sub-tabs (< sm) to save vertical space in portrait & landscape */}
+                <div className="flex sm:hidden items-center justify-between gap-1.5">
+                  <div className="flex gap-1 bg-white/80 p-1 rounded-xl flex-1">
+                    {(
+                      [
+                        { id: 'blocks', label: 'Детали' },
+                        { id: 'aim', label: 'Прицел' },
+                        { id: 'materials', label: 'Материал' },
+                      ] as { id: MobileDockTab; label: string }[]
+                    ).map((t) => (
                       <button
-                        key={arc}
-                        onClick={() => setThrowArc(arc)}
-                        className={`px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
-                          throwArc === arc
-                            ? 'bg-[#7548E8] text-white'
-                            : 'text-[#2E1065] hover:bg-slate-100'
+                        key={t.id}
+                        onClick={() => setMobileDockTab(t.id)}
+                        className={`flex-1 min-h-[34px] rounded-lg font-display text-xs font-extrabold cursor-pointer ${
+                          mobileDockTab === t.id ? 'bg-[#7548E8] text-white' : 'text-[#2E1065]'
                         }`}
                       >
-                        {arc === 'low' ? 'Низкая' : arc === 'medium' ? 'Средняя' : 'Высокая'}
+                        {t.label}
                       </button>
                     ))}
                   </div>
+                  <button
+                    onClick={() => {
+                      const vel = computeLaunchVelocity(
+                        manualPower / 100,
+                        manualSteerDeg,
+                        manualPitchOffset,
+                        throwArc,
+                      );
+                      fireSlingshot(vel, manualPower);
+                    }}
+                    disabled={
+                      !isMyTurn ||
+                      activeStock <= 0 ||
+                      isDynamiteLocked ||
+                      (isDynamiteSelected && dynamiteMode === 'precision')
+                    }
+                    className="min-h-[40px] px-3.5 rounded-xl bg-[#B7F542] disabled:opacity-45 text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] flex items-center gap-1 cursor-pointer shrink-0"
+                  >
+                    <Flame className="w-3.5 h-3.5" />
+                    <span>{isDynamiteSelected ? 'Бросок' : 'Запуск!'}</span>
+                  </button>
+                </div>
 
-                  {/* Fine Tension / Power + Steer + Pitch */}
-                  <div className="flex flex-wrap items-center gap-2 bg-white/90 rounded-xl px-2.5 py-1 border border-[#7548E8]/15">
-                    <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
-                      <span>Сила {manualPower}%</span>
-                      <input
-                        type="range"
-                        min={15}
-                        max={100}
-                        value={manualPower}
-                        onChange={(e) => setManualPower(Number(e.target.value))}
-                        className="w-16 sm:w-20 accent-[#7548E8] cursor-pointer"
-                      />
-                    </label>
-                    <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
-                      <span>Курс {manualSteerDeg}°</span>
-                      <input
-                        type="range"
-                        min={-35}
-                        max={35}
-                        value={manualSteerDeg}
-                        onChange={(e) => setManualSteerDeg(Number(e.target.value))}
-                        className="w-14 sm:w-16 accent-[#48C9D8] cursor-pointer"
-                      />
-                    </label>
-                    <label className="hidden md:flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
-                      <span>Угол {manualPitchOffset >= 0 ? `+${manualPitchOffset}` : manualPitchOffset}°</span>
-                      <input
-                        type="range"
-                        min={-12}
-                        max={25}
-                        value={manualPitchOffset}
-                        onChange={(e) => setManualPitchOffset(Number(e.target.value))}
-                        className="w-14 accent-[#FFB83D] cursor-pointer"
-                      />
-                    </label>
-                  </div>
+                {/* Row 1: Fine Aim OR Dynamite Mode Selector */}
+                <div
+                  className={`${
+                    mobileDockTab === 'aim' ? 'flex' : 'hidden sm:flex'
+                  } flex-wrap items-center justify-between gap-1.5`}
+                >
+                  {isDynamiteSelected ? (
+                    <div className="flex flex-wrap items-center gap-2 bg-rose-50 rounded-xl p-1.5 border border-rose-200">
+                      <span className="text-[11px] font-black text-[#9E2F23] px-1">
+                        Режим динамита:
+                      </span>
+                      <button
+                        onClick={() => setDynamiteMode('throw')}
+                        className={`min-h-[34px] px-3 py-1 rounded-lg font-display text-xs font-extrabold cursor-pointer ${
+                          dynamiteMode === 'throw'
+                            ? 'bg-[#D95B4D] text-white shadow'
+                            : 'bg-white text-[#9E2F23]'
+                        }`}
+                      >
+                        Бросок (радиус)
+                      </button>
+                      <button
+                        onClick={() => setDynamiteMode('precision')}
+                        className={`min-h-[34px] px-3 py-1 rounded-lg font-display text-xs font-extrabold cursor-pointer ${
+                          dynamiteMode === 'precision'
+                            ? 'bg-[#D95B4D] text-white shadow'
+                            : 'bg-white text-[#9E2F23]'
+                        }`}
+                      >
+                        Точечное удаление (дрон)
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1 bg-white/90 rounded-xl p-1 border border-[#7548E8]/15">
+                      <span className="text-[11px] font-extrabold text-[#2E1065] px-1">
+                        Дуга:
+                      </span>
+                      {(['low', 'medium', 'high'] as ThrowArc[]).map((arc) => (
+                        <button
+                          key={arc}
+                          onClick={() => setThrowArc(arc)}
+                          className={`min-h-[32px] px-2 py-1 rounded-lg text-[11px] font-extrabold cursor-pointer ${
+                            throwArc === arc
+                              ? 'bg-[#7548E8] text-white'
+                              : 'text-[#2E1065] hover:bg-slate-100'
+                          }`}
+                        >
+                          {arc === 'low' ? 'Низк.' : arc === 'medium' ? 'Средн.' : 'Высок.'}
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
-                  {/* Magnet + Rotate + Direct Fire Button */}
+                  {(!isDynamiteSelected || dynamiteMode === 'throw') && (
+                    <div className="flex flex-wrap items-center gap-2.5 bg-white/90 rounded-xl px-2.5 py-1.5 border border-[#7548E8]/15">
+                      <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
+                        <span>Сила {manualPower}%</span>
+                        <input
+                          type="range"
+                          min={15}
+                          max={100}
+                          value={manualPower}
+                          onChange={(e) => setManualPower(Number(e.target.value))}
+                          className="w-20 sm:w-24 accent-[#7548E8] cursor-pointer"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
+                        <span>Курс {manualSteerDeg}°</span>
+                        <input
+                          type="range"
+                          min={-35}
+                          max={35}
+                          value={manualSteerDeg}
+                          onChange={(e) => setManualSteerDeg(Number(e.target.value))}
+                          className="w-16 sm:w-20 accent-[#48C9D8] cursor-pointer"
+                        />
+                      </label>
+                      <label className="hidden md:flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
+                        <span>
+                          Угол {manualPitchOffset >= 0 ? `+${manualPitchOffset}` : manualPitchOffset}°
+                        </span>
+                        <input
+                          type="range"
+                          min={-12}
+                          max={25}
+                          value={manualPitchOffset}
+                          onChange={(e) => setManualPitchOffset(Number(e.target.value))}
+                          className="w-14 accent-[#FFB83D] cursor-pointer"
+                        />
+                      </label>
+                    </div>
+                  )}
+
                   <div className="flex items-center gap-1.5">
-                    <div className="hidden sm:flex items-center gap-1.5 bg-white/90 rounded-xl px-2 py-1 border border-[#48C9D8]/40">
-                      <Magnet className="w-3.5 h-3.5 text-[#7548E8]" />
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={magnetStrength}
-                        onChange={(e) => setMagnetStrength(Number(e.target.value))}
-                        className="w-14 accent-[#7548E8] cursor-pointer"
-                      />
-                      <span className="font-mono text-[10px] font-extrabold text-[#7548E8] w-7 text-right">
-                        {magnetStrength}%
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-0.5 bg-white/90 rounded-xl px-1 py-0.5">
-                      <button
-                        onClick={() => setYawSteps((y) => y - 1)}
-                        className="p-1 text-[#7548E8] hover:bg-slate-100 rounded-lg cursor-pointer"
-                      >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                      </button>
-                      <span className="font-mono text-[10px] font-bold text-[#2E1065] w-7 text-center">
-                        {((yawSteps * 45) % 360 + 360) % 360}°
-                      </span>
-                      <button
-                        onClick={() => setYawSteps((y) => y + 1)}
-                        className="p-1 text-[#7548E8] hover:bg-slate-100 rounded-lg cursor-pointer"
-                      >
-                        <RotateCw className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-
                     {!isDynamiteSelected && (
+                      <>
+                        <div className="hidden sm:flex items-center gap-1.5 bg-white/90 rounded-xl px-2 py-1 border border-[#48C9D8]/40">
+                          <Magnet className="w-3.5 h-3.5 text-[#7548E8]" />
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={5}
+                            value={magnetStrength}
+                            onChange={(e) => setMagnetStrength(Number(e.target.value))}
+                            className="w-14 accent-[#7548E8] cursor-pointer"
+                          />
+                          <span className="font-mono text-[10px] font-extrabold text-[#7548E8] w-7 text-right">
+                            {magnetStrength}%
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-0.5 bg-white/90 rounded-xl px-1 py-0.5">
+                          <button
+                            onClick={() => setYawSteps((y) => y - 1)}
+                            className="min-h-[32px] min-w-[32px] flex items-center justify-center text-[#7548E8] hover:bg-slate-100 rounded-lg cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="font-mono text-[10px] font-bold text-[#2E1065] w-7 text-center">
+                            {((yawSteps * 45) % 360 + 360) % 360}°
+                          </span>
+                          <button
+                            onClick={() => setYawSteps((y) => y + 1)}
+                            className="min-h-[32px] min-w-[32px] flex items-center justify-center text-[#7548E8] hover:bg-slate-100 rounded-lg cursor-pointer"
+                          >
+                            <RotateCw className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </>
+                    )}
+
+                    {(!isDynamiteSelected || dynamiteMode === 'throw') && (
                       <button
                         onClick={() => {
                           const vel = computeLaunchVelocity(
@@ -2281,18 +3270,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                           );
                           fireSlingshot(vel, manualPower);
                         }}
-                        disabled={!isMyTurn || activeStock <= 0}
-                        className="px-3.5 py-1.5 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] disabled:opacity-45 text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] flex items-center gap-1 cursor-pointer"
+                        disabled={!isMyTurn || activeStock <= 0 || isDynamiteLocked}
+                        className="hidden sm:flex min-h-[36px] px-3.5 py-1.5 rounded-xl bg-[#B7F542] hover:bg-[#CAFA66] disabled:opacity-45 text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] items-center gap-1 cursor-pointer"
                       >
                         <Flame className="w-3.5 h-3.5" />
-                        <span>Запуск!</span>
+                        <span>{isDynamiteSelected ? 'Бросить!' : 'Запуск!'}</span>
                       </button>
                     )}
                   </div>
                 </div>
 
-                {/* Row 2: Materials Override */}
-                <div className="flex items-center justify-between gap-2 flex-wrap">
+                {/* Row 2: Materials Strip */}
+                <div
+                  className={`${
+                    mobileDockTab === 'materials' ? 'flex' : 'hidden sm:flex'
+                  } items-center justify-between gap-2 flex-wrap`}
+                >
                   <div className="flex items-center gap-1.5 overflow-x-auto thin-scroll">
                     <span className="text-[11px] font-extrabold text-[#7548E8] mr-1">
                       Материал:
@@ -2302,10 +3295,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                         key={mat.id}
                         onClick={() => setSelectedMaterial(mat.id)}
                         title={mat.traitLabel}
-                        className={`px-2 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0 ${
+                        className={`min-h-[34px] px-2.5 py-1 rounded-xl text-[11px] font-bold flex items-center gap-1 cursor-pointer shrink-0 ${
                           selectedMaterial === mat.id
                             ? 'bg-[#7548E8] text-white'
-                            : 'bg-white/80 text-[#2E1065]'
+                            : 'bg-white/85 text-[#2E1065]'
                         }`}
                       >
                         <span
@@ -2321,29 +3314,32 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                     className="text-[11px] font-extrabold text-[#7548E8] hover:underline flex items-center gap-1 cursor-pointer shrink-0"
                   >
                     <ShoppingBag className="w-3.5 h-3.5" />
-                    <span>Докупить материалы</span>
+                    <span>Докупить</span>
                   </button>
                 </div>
 
-                {/* Row 3: Dynamite + 18 Elements Strip */}
-                <div className="flex items-center gap-1.5 overflow-x-auto thin-scroll pb-0.5">
-                  {/* Dynamite Button */}
+                {/* Row 3: Dynamite + Building Elements Strip */}
+                <div
+                  className={`${
+                    mobileDockTab === 'blocks' ? 'flex' : 'hidden sm:flex'
+                  } items-center gap-1.5 overflow-x-auto thin-scroll pb-0.5`}
+                >
                   <button
                     onClick={() => {
                       setSelectedTool('dynamite');
                       soundEngine.playPlace(false);
                     }}
-                    className={`px-2.5 py-1.5 rounded-2xl border-2 flex items-center gap-1.5 shrink-0 cursor-pointer transition-transform ${
+                    className={`min-h-[40px] px-3 py-1.5 rounded-2xl border-2 flex items-center gap-1.5 shrink-0 cursor-pointer transition-transform ${
                       isDynamiteSelected
-                        ? 'bg-[#D95B4D] border-white text-white shadow-[0_3px_0_#9E2F23] scale-[1.03]'
+                        ? 'bg-[#D95B4D] border-white text-white shadow-[0_3px_0_#9E2F23]'
                         : 'bg-rose-50 border-white text-[#9E2F23] hover:bg-rose-100'
                     } ${(team.materials.dynamite ?? 0) === 0 ? 'opacity-45' : ''}`}
                   >
-                    <Bomb className="w-3.5 h-3.5 shrink-0" />
+                    <Bomb className="w-4 h-4 shrink-0" />
                     <span className="font-display text-xs font-black whitespace-nowrap">
                       Динамит
                     </span>
-                    <span className="font-mono text-[10px] font-extrabold tabular-nums">
+                    <span className="font-mono text-[11px] font-extrabold tabular-nums">
                       {team.materials.dynamite ?? 0}
                     </span>
                   </button>
@@ -2359,23 +3355,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                           setSelectedMaterial(el.defaultMaterial);
                           soundEngine.playPlace(false);
                         }}
-                        className={`px-2.5 py-1.5 rounded-2xl border-2 flex items-center gap-2 shrink-0 cursor-pointer transition-transform ${
+                        className={`min-h-[40px] px-3 py-1.5 rounded-2xl border-2 flex items-center gap-2 shrink-0 cursor-pointer transition-transform ${
                           active
-                            ? 'bg-[#B7F542] border-[#7548E8] shadow-[0_3px_0_#7548E8] scale-[1.03]'
+                            ? 'bg-[#B7F542] border-[#7548E8] shadow-[0_3px_0_#7548E8]'
                             : 'bg-white/85 border-white hover:bg-white'
                         } ${count === 0 ? 'opacity-45' : ''}`}
                       >
                         <span
                           className="w-3 h-3 rounded-sm shrink-0 border border-black/15"
                           style={{
-                            backgroundColor:
-                              MATERIAL_3D_MAP[el.defaultMaterial].colorPrimary,
+                            backgroundColor: MATERIAL_3D_MAP[el.defaultMaterial].colorPrimary,
                           }}
                         />
                         <span className="font-display text-xs font-extrabold text-[#2E1065] whitespace-nowrap">
                           {el.name}
                         </span>
-                        <span className="font-mono text-[10px] font-bold text-[#7548E8] tabular-nums">
+                        <span className="font-mono text-[11px] font-bold text-[#7548E8] tabular-nums">
                           {count}
                         </span>
                       </button>
@@ -2384,6 +3379,197 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 </div>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* DYNAMITE CONFIRMATION POPUP (Both Throw & Precision Drone modes) */}
+      {pendingDynamiteConfirm && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div className="bg-[#D95B4D] px-5 py-4 flex items-center justify-between text-white">
+              <div className="flex items-center gap-2">
+                <Bomb className="w-5 h-5" />
+                <h3 className="font-display font-black text-base sm:text-lg">
+                  {pendingDynamiteConfirm.mode === 'precision'
+                    ? 'Точечное удаление дроном'
+                    : 'Бросок динамита из рогатки'}
+                </h3>
+              </div>
+              <button
+                onClick={() => setPendingDynamiteConfirm(null)}
+                className="p-1.5 rounded-xl bg-white/20 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-sm font-bold text-[#2E1065]">{pendingDynamiteConfirm.label}</p>
+              <p className="text-xs text-slate-700 leading-relaxed">
+                {pendingDynamiteConfirm.mode === 'precision'
+                  ? 'Квадрокоптер подлетит и закрепит заряд на выбранном блоке. После взрыва будет удалён ТОЛЬКО он. Во время операции действия команды временно блокируются.'
+                  : 'Динамит полетит из рогатки и взорвётся в указанной точке, разрушив все блоки в радиусе поражения. Во время взрыва действия команды временно блокируются.'}
+              </p>
+              <div className="flex justify-end gap-2.5">
+                <button
+                  onClick={() => setPendingDynamiteConfirm(null)}
+                  className="min-h-[42px] px-4 py-2 rounded-xl bg-white font-display font-bold text-sm text-slate-700 cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  onClick={() => void executeConfirmedDynamite()}
+                  className="min-h-[42px] px-5 py-2 rounded-xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-black text-sm shadow-[0_3px_0_#9E2F23] cursor-pointer"
+                >
+                  {pendingDynamiteConfirm.mode === 'precision' ? 'Отправить дрон' : 'Взорвать'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CAPTAIN PROJECT & TEAM MANAGEMENT MODAL */}
+      {captainProjectModalOpen && isCaptain && (
+        <div className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-4">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
+            <div className="bg-[#7548E8] px-5 py-4 flex items-center justify-between text-white">
+              <h3 className="font-display font-black text-lg">Управление проектом (Капитан)</h3>
+              <button
+                onClick={() => setCaptainProjectModalOpen(false)}
+                className="p-1.5 rounded-xl bg-white/20 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-3">
+              {captainActionStep === 'menu' && (
+                <>
+                  <p className="text-xs text-slate-700 leading-relaxed">
+                    Вы можете полностью очистить стройплощадку и начать новый дом с чистого листа или распустить команду.
+                  </p>
+                  <button
+                    onClick={() => setCaptainActionStep('confirm_reset')}
+                    className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#C97C10] cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>Удалить проект и начать с пустой площадки</span>
+                  </button>
+                  <button
+                    onClick={() => setCaptainActionStep('confirm_delete')}
+                    className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#9E2F23] cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>Удалить команду</span>
+                  </button>
+                </>
+              )}
+
+              {captainActionStep === 'confirm_reset' && (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1.5">
+                    <div className="font-extrabold flex items-center gap-1.5 text-[#9E2F23]">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>Внимание: последствия сброса проекта</span>
+                    </div>
+                    <ul className="list-disc pl-4 space-y-1">
+                      <li>Все установленные блоки, текущий чертёж и прогресс постройки будут удалены.</li>
+                      <li>Площадка станет полностью пустой для нового строительства.</li>
+                      <li>
+                        <strong>Ваши накопленные игровые баллы обнулятся до 0.</strong>
+                      </li>
+                      <li>Личные аккаунты и профили сокомандников полностью сохраняются.</li>
+                    </ul>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                      С чего начать пустую площадку?
+                    </label>
+                    <select
+                      value={resetNextBlueprint}
+                      onChange={(e) => setResetNextBlueprint(e.target.value)}
+                      className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-xs"
+                    >
+                      {BLUEPRINT_TEMPLATES.map((bp) => (
+                        <option key={bp.id} value={bp.id}>
+                          {bp.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex justify-end gap-2">
+                    <button
+                      disabled={captainActionBusy}
+                      onClick={() => setCaptainActionStep('menu')}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-white font-display font-bold text-xs text-slate-700 cursor-pointer"
+                    >
+                      Назад
+                    </button>
+                    <button
+                      disabled={captainActionBusy}
+                      onClick={async () => {
+                        setCaptainActionBusy(true);
+                        try {
+                          await onResetProject(team.id, resetNextBlueprint);
+                          for (const id of Array.from(blockEntitiesRef.current.keys())) {
+                            removeEntity(id);
+                          }
+                          setFallenBlockIds([]);
+                          setCaptainProjectModalOpen(false);
+                          soundEngine.playChime();
+                          showToast('Проект очищен! Начинаем с пустой площадки.');
+                        } finally {
+                          setCaptainActionBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D95B4D] text-white font-display font-black text-xs cursor-pointer disabled:opacity-60"
+                    >
+                      {captainActionBusy ? 'Сброс...' : 'Подтвердить сброс'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {captainActionStep === 'confirm_delete' && (
+                <div className="space-y-3">
+                  <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-xs text-rose-950 space-y-1">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-[#D95B4D]" />
+                      <span>Удалить команду «{team.name}»?</span>
+                    </div>
+                    <p>
+                      Команда и вся стройплощадка будут удалены безвозвратно. Личные аккаунты участников останутся нетронутыми.
+                    </p>
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      disabled={captainActionBusy}
+                      onClick={() => setCaptainActionStep('menu')}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-white font-display font-bold text-xs text-slate-700 cursor-pointer"
+                    >
+                      Отмена
+                    </button>
+                    <button
+                      disabled={captainActionBusy}
+                      onClick={async () => {
+                        setCaptainActionBusy(true);
+                        try {
+                          await onDeleteTeam(team.id);
+                          setCaptainProjectModalOpen(false);
+                        } finally {
+                          setCaptainActionBusy(false);
+                        }
+                      }}
+                      className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D95B4D] text-white font-display font-black text-xs cursor-pointer disabled:opacity-60"
+                    >
+                      {captainActionBusy ? 'Удаление...' : 'Удалить команду'}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         </div>
       )}
@@ -2430,7 +3616,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         </div>
       )}
 
-      {/* SHOP MODAL (Materials & Dynamite) */}
+      {/* SHOP MODAL */}
       {shopOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-2xl w-full shadow-2xl overflow-hidden">
@@ -2462,7 +3648,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                         {item.isDynamite && <Bomb className="w-4 h-4 text-[#D95B4D]" />}
                         <span>{item.name}</span>
                         <span className="text-[11px] font-mono text-[#7548E8]">
-                          (на складе: {currentQty})
+                          ({currentQty})
                         </span>
                       </div>
                       <p className="text-[11px] text-slate-600 mt-0.5 line-clamp-2">{item.description}</p>
@@ -2474,7 +3660,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                         if (res.ok) soundEngine.playScoreBonus();
                       }}
                       disabled={!canAfford}
-                      className="px-3 py-2 rounded-xl bg-[#B7F542] disabled:bg-slate-200 text-[#7548E8] disabled:text-slate-500 font-display font-black text-xs shrink-0 shadow-[0_3px_0_#7EB81B] disabled:shadow-none cursor-pointer"
+                      className="min-h-[38px] px-3 py-2 rounded-xl bg-[#B7F542] disabled:bg-slate-200 text-[#7548E8] disabled:text-slate-500 font-display font-black text-xs shrink-0 shadow-[0_3px_0_#7EB81B] disabled:shadow-none cursor-pointer"
                     >
                       +{item.packSize} · {item.price} б.
                     </button>
@@ -2491,14 +3677,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
             <div className="bg-[#7548E8] px-5 py-4 flex items-center justify-between text-white">
-              <h3 className="font-display font-black text-lg">Таймер этапа (по желанию)</h3>
+              <h3 className="font-display font-black text-lg">Таймер этапа</h3>
               <button onClick={() => setTimerModalOpen(false)} className="p-1.5 rounded-xl bg-white/20 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
             <div className="p-5 space-y-3">
               <p className="text-xs text-slate-700 leading-relaxed">
-                Установите время на текущий этап чертежа ({STAGE_TITLES[blueprintProgress.activeStage]}). При успехе команда получает +80 бонусных баллов, а при просрочке с капитана списывается 35 баллов!
+                Установите время на текущий этап ({STAGE_TITLES[blueprintProgress.activeStage]}). При успехе +80 бонусных баллов, при просрочке -35 баллов с капитана.
               </p>
               <div className="grid grid-cols-2 gap-2.5">
                 {[
@@ -2519,7 +3705,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                       setTimerModalOpen(false);
                       showToast(`Таймер запущен: ${opt.label}`);
                     }}
-                    className="py-3 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-sm shadow-[0_4px_0_#C97C10] cursor-pointer"
+                    className="min-h-[44px] py-3 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-sm shadow-[0_4px_0_#C97C10] cursor-pointer"
                   >
                     {opt.label}
                   </button>
@@ -2589,7 +3775,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         </div>
       )}
 
-      {/* CAPTAIN ELECTION VOTING MODAL (Auto-opens for all teammates when Captain reaches 0 points) */}
+      {/* CAPTAIN ELECTION VOTING MODAL */}
       {!isSpectating && team.election?.active && (
         <div className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">

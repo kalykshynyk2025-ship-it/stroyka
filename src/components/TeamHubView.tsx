@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Crown,
@@ -7,8 +8,10 @@ import {
   LogOut,
   Map as MapIcon,
   Plus,
+  RefreshCw,
   Shield,
   ThumbsUp,
+  Trash2,
   UserMinus,
   UserPlus,
   X,
@@ -52,6 +55,8 @@ interface TeamHubViewProps {
   onAddSlingshotSlot: (teamId: string, candidate: Omit<SlingshotSlot, 'playerId'>) => Promise<void>;
   onInvitePlayer: (teamId: string, target: PublicPlayer, slingshotSlotId: string) => Promise<void>;
   onSetBuildMode: (teamId: string, mode: BuildMode) => Promise<void>;
+  onResetProject: (teamId: string, nextBlueprintId?: string) => Promise<void>;
+  onDeleteTeam: (teamId: string) => Promise<void>;
   onEnterArena: (teamId: string) => void;
   onOpenCityMap: () => void;
   onBackToMenu: () => void;
@@ -73,6 +78,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   onAddSlingshotSlot,
   onInvitePlayer,
   onSetBuildMode,
+  onResetProject,
+  onDeleteTeam,
   onEnterArena,
   onOpenCityMap,
   onBackToMenu,
@@ -93,6 +100,8 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
     playerId: string;
     name: string;
   } | null>(null);
+  const [projectModal, setProjectModal] = useState<'reset' | 'delete' | null>(null);
+  const [resetBlueprintChoice, setResetBlueprintChoice] = useState<string>('free');
 
   const isCaptain = myTeam?.captainId === player.id;
   const myMember = myTeam?.members.find((m) => m.id === player.id);
@@ -605,6 +614,39 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                     </div>
                   </div>
                 )}
+
+                {/* Captain Danger Zone: Reset Project / Delete Team */}
+                {isCaptain && (
+                  <div className="bg-rose-50/90 border-2 border-rose-200 rounded-2xl p-4 space-y-2.5">
+                    <div className="text-xs font-extrabold text-[#9E2F23] uppercase">
+                      Управление строительным проектом (только капитан)
+                    </div>
+                    <p className="text-[11px] text-slate-700 leading-relaxed">
+                      При очистке проекта обнуляются блоки, чертёж, прогресс и игровые баллы капитана. Личные аккаунты участников сохраняются.
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetBlueprintChoice('free');
+                          setProjectModal('reset');
+                        }}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Удалить проект и начать с нуля</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setProjectModal('delete')}
+                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Удалить команду</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Join Requests & Invite Registered Players */}
@@ -811,6 +853,98 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                 className="px-4 py-2 rounded-xl bg-[#D95B4D] text-white font-display font-extrabold text-sm cursor-pointer"
               >
                 Подтвердить исключение
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {projectModal && myTeam && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+            <div className="flex items-center gap-2 text-[#D95B4D]">
+              <AlertTriangle className="w-5 h-5 shrink-0" />
+              <h3 className="font-display font-black text-lg text-[#2E1065]">
+                {projectModal === 'reset'
+                  ? 'Очистить проект и начать заново?'
+                  : `Удалить команду «${myTeam.name}»?`}
+              </h3>
+            </div>
+
+            {projectModal === 'reset' ? (
+              <div className="space-y-3">
+                <ul className="list-disc pl-4 text-xs text-slate-700 space-y-1">
+                  <li>Все установленные блоки, текущий чертёж и прогресс строительства будут удалены.</li>
+                  <li>Площадка станет пустой.</li>
+                  <li>
+                    <strong>Накопленные игровые баллы капитана обнулятся до 0.</strong>
+                  </li>
+                  <li>Личные аккаунты и данные сокомандников сохраняются.</li>
+                </ul>
+                <div>
+                  <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                    Режим новой пустой площадки
+                  </label>
+                  <select
+                    value={resetBlueprintChoice}
+                    onChange={(e) => setResetBlueprintChoice(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-xs"
+                  >
+                    {BLUEPRINT_TEMPLATES.map((bp) => (
+                      <option key={bp.id} value={bp.id}>
+                        {bp.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            ) : (
+              <p className="text-sm text-slate-700 leading-relaxed">
+                Команда «{myTeam.name}», её стройплощадка и история постройки будут удалены безвозвратно. Личные аккаунты участников сохранятся.
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2.5">
+              <button
+                disabled={submitting}
+                onClick={() => setProjectModal(null)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-white font-display font-bold text-sm text-slate-700 cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                disabled={submitting}
+                onClick={async () => {
+                  setSubmitting(true);
+                  setErrorMsg('');
+                  try {
+                    if (projectModal === 'reset') {
+                      await onResetProject(myTeam.id, resetBlueprintChoice);
+                      setProjectModal(null);
+                      showNotice('Проект очищен! Участок готов к новой стройке.');
+                    } else {
+                      await onDeleteTeam(myTeam.id);
+                      setProjectModal(null);
+                      setTab('teams');
+                      showNotice('Команда удалена.');
+                    }
+                  } catch (err) {
+                    setErrorMsg(
+                      err instanceof Error && err.message
+                        ? err.message
+                        : 'Не удалось выполнить действие.',
+                    );
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-[#D95B4D] text-white font-display font-black text-sm cursor-pointer disabled:opacity-60"
+              >
+                {submitting
+                  ? 'Выполняем...'
+                  : projectModal === 'reset'
+                    ? 'Сбросить проект'
+                    : 'Удалить команду'}
               </button>
             </div>
           </div>

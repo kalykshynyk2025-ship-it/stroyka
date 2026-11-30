@@ -60,6 +60,7 @@
         "slingshotSlots": { "type": "array" },
         "timer": { "type": "object" },
         "election": { "type": "object" },
+        "dynamiteLock": { "type": "object" },
         "likes": { "type": "array" },
         "votes": { "type": "array" },
         "createdAt": { "type": "object" },
@@ -159,7 +160,7 @@
         "playerName": { "type": "string", "minLength": 1, "maxLength": 24 },
         "delta": { "type": "number" },
         "reason": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "category": { "type": "string", "enum": ["accuracy", "blueprint", "timer_bonus", "timer_penalty", "shop", "launch", "dynamite", "election"] },
+        "category": { "type": "string", "enum": ["accuracy", "blueprint", "timer_bonus", "timer_penalty", "shop", "launch", "dynamite", "election", "project_reset"] },
         "createdAt": { "type": "object" }
       },
       "required": ["id", "teamId", "playerId", "playerName", "delta", "reason", "category", "createdAt"]
