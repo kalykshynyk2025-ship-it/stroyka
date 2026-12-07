@@ -113,9 +113,29 @@ export interface MaterialPhysicsDef {
   traitLabel: string;
 }
 
+export type PlayerAchievementId =
+  | 'first_steps'
+  | 'verified_email'
+  | 'team_player'
+  | 'team_captain'
+  | 'first_block'
+  | 'master_builder'
+  | 'sharpshooter'
+  | 'house_owner'
+  | 'rich_architect'
+  | 'rising_level';
+
+export interface PlayerAchievementDef {
+  id: PlayerAchievementId;
+  title: string;
+  description: string;
+  icon: 'star' | 'mail' | 'users' | 'crown' | 'box' | 'layers' | 'target' | 'home' | 'coins' | 'award';
+}
+
 export interface PlayerProfile {
   id: string;
   name: string;
+  nicknameKey?: string;
   email: string;
   age: number;
   avatarId: string;
@@ -125,6 +145,7 @@ export interface PlayerProfile {
   xp: number;
   role: 'player' | 'admin';
   emailVerified?: boolean;
+  achievements?: PlayerAchievementId[];
 }
 
 export interface PublicPlayer {
@@ -133,6 +154,7 @@ export interface PublicPlayer {
   avatarId: string;
   color: string;
   points: number;
+  level?: number;
   teamId: string | null;
   online: boolean;
 }

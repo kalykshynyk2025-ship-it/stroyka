@@ -40,11 +40,16 @@ import {
 import {
   ACHIEVEMENT_MATERIAL_REWARDS,
   AVATARS,
+  computePlayerStatsAndAchievements,
   createDefaultSlingshotSlots,
   createInitialTeamMaterials,
   evaluateHouseMilestones,
+  isValidEmailAddress,
+  PLAYER_ACHIEVEMENTS,
   PLAYER_COLORS,
   SHOP_ITEMS,
+  toNicknameKey,
+  validateNickname,
 } from '../../shared/catalog.ts';
 import type {
   BlockSyncStatus,
@@ -63,6 +68,7 @@ import type {
   MaterialId,
   MaterialStockKey,
   PlacedBlock3D,
+  PlayerAchievementId,
   PlayerProfile,
   PresenceStatus,
   PublicPlayer,
@@ -75,6 +81,8 @@ import type {
   TeamPurchase,
 } from '../../shared/types.ts';
 import { auth, db, googleProvider, handleFirestoreError, OperationType } from '../firebase.ts';
+
+const VALID_ACHIEVEMENT_IDS = new Set<string>(PLAYER_ACHIEVEMENTS.map((a) => a.id));
 
 function sanitizeText(input: unknown, maxLen: number): string {
   if (typeof input !== 'string') return '';
@@ -144,8 +152,11 @@ export function mapAuthErrorMessage(err: unknown): string {
   switch (code) {
     case 'auth/email-already-in-use':
       return 'Этот Email уже зарегистрирован. Переключитесь на вкладку «Вход» или восстановите пароль.';
+    case 'auth/account-exists-with-different-credential':
+      return 'Аккаунт с этим Email уже существует с другим способом входа. Войдите по Email и паролю или восстановите пароль.';
     case 'auth/invalid-email':
-      return 'Некорректный формат Email.';
+    case 'auth/missing-email':
+      return 'Некорректный формат Email. Подойдёт любой почтовый сервис.';
     case 'auth/weak-password':
       return 'Пароль слишком короткий (минимум 6 символов).';
     case 'auth/invalid-credential':
@@ -168,6 +179,7 @@ export function mapAuthErrorMessage(err: unknown): string {
     case 'auth/operation-not-supported-in-this-environment':
       return 'Вход через всплывающее окно не поддерживается в текущем браузере.';
     case 'auth/unauthorized-domain':
+    case 'auth/unauthorized-continue-uri':
       return 'Домен сайта не добавлен в Firebase Auth (Authentication → Settings → Authorized domains).';
     case 'auth/requires-recent-login':
       return 'Для этого действия требуется повторно подтвердить вход в аккаунт.';
@@ -239,6 +251,9 @@ export function useCitySync({
   const launchSeqRef = useRef<number>(0);
   const presenceSeqRef = useRef<number>(0);
   const lastPresenceSentAtRef = useRef<number>(0);
+  const lastVerifyPollAtRef = useRef<number>(0);
+  const lastSyncedAchievementsKeyRef = useRef<string>('');
+  const claimedLegacyNickForUidRef = useRef<string>('');
 
   // Track browser network state + periodic freshness clock for online/connecting/offline checks
   useEffect(() => {
@@ -288,6 +303,7 @@ export function useCitySync({
         setPresenceByTeam({});
         setRequestsByTeam({});
         setBlocksByTeam({});
+        setBlocksHydratedByTeam({});
         setCustomBlueprintsByTeam({});
         setScoreLogsByTeam({});
         setPurchasesByTeam({});
@@ -295,6 +311,9 @@ export function useCitySync({
         setCityChat([]);
         setIncomingInvites([]);
         localLaunchedBlocksRef.current = {};
+        prevBlockIdsRef.current = {};
+        lastSyncedAchievementsKeyRef.current = '';
+        claimedLegacyNickForUidRef.current = '';
       }
     });
     return () => unsub();
@@ -321,9 +340,21 @@ export function useCitySync({
           return;
         }
         const d = snap.data();
+        const parsedAchievements = Array.isArray(d.achievements)
+          ? (d.achievements.filter(
+              (a: unknown): a is PlayerAchievementId =>
+                typeof a === 'string' && VALID_ACHIEVEMENT_IDS.has(a),
+            ) as PlayerAchievementId[])
+          : ['first_steps' as PlayerAchievementId];
+        const liveVerified = Boolean(
+          auth.currentUser && auth.currentUser.uid === authUser.uid
+            ? auth.currentUser.emailVerified
+            : authUser.emailVerified,
+        );
         setProfile({
           id: authUser.uid,
           name: String(d.displayName || authUser.displayName || 'Строитель'),
+          nicknameKey: typeof d.nicknameKey === 'string' ? d.nicknameKey : undefined,
           email: String(d.email || authUser.email || ''),
           age: Number(d.age) || 18,
           avatarId: String(d.avatarId || 'architect'),
@@ -332,7 +363,8 @@ export function useCitySync({
           level: Number(d.level ?? 1),
           xp: Number(d.xp ?? 0),
           role: d.role === 'admin' ? 'admin' : 'player',
-          emailVerified: authUser.emailVerified,
+          emailVerified: liveVerified,
+          achievements: parsedAchievements,
         });
         setNeedsProfileSetup(false);
       },
@@ -340,6 +372,67 @@ export function useCitySync({
     );
     return () => unsub();
   }, [authReady, authUser]);
+
+  // 2b. Auto-refresh emailVerified when returning to the tab after clicking the verification link
+  useEffect(() => {
+    if (!authReady || !authUser || !profile || profile.emailVerified) return;
+    const pollVerify = async () => {
+      const cur = auth.currentUser;
+      if (!cur || cur.emailVerified) return;
+      const now = Date.now();
+      if (now - lastVerifyPollAtRef.current < 8000) return;
+      lastVerifyPollAtRef.current = now;
+      try {
+        await cur.reload();
+        if (cur.emailVerified) {
+          setProfile((prev) => (prev ? { ...prev, emailVerified: true } : prev));
+        }
+      } catch {
+        // ignore transient network errors
+      }
+    };
+    const onVis = () => {
+      if (document.visibilityState === 'visible') void pollVerify();
+    };
+    const onFocus = () => void pollVerify();
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('focus', onFocus);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [authReady, authUser, Boolean(profile), Boolean(profile?.emailVerified)]);
+
+  // 2c. Non-destructive legacy nickname reservation backfill for existing accounts on sign-in
+  useEffect(() => {
+    if (!authReady || !authUser || !profile) return;
+    const check = validateNickname(profile.name);
+    if (!check.ok) return;
+    const stamp = `${authUser.uid}:${check.key}`;
+    if (claimedLegacyNickForUidRef.current === stamp) return;
+    claimedLegacyNickForUidRef.current = stamp;
+    void (async () => {
+      try {
+        const claimRef = doc(db, 'usernames', check.key);
+        const claimSnap = await getDoc(claimRef);
+        if (!claimSnap.exists()) {
+          await setDoc(claimRef, {
+            key: check.key,
+            uid: authUser.uid,
+            createdAt: serverTimestamp(),
+          });
+        }
+        if (!profile.nicknameKey && (!claimSnap.exists() || claimSnap.data().uid === authUser.uid)) {
+          await updateDoc(doc(db, 'users', authUser.uid), {
+            nicknameKey: check.key,
+            updatedAt: serverTimestamp(),
+          }).catch(() => {});
+        }
+      } catch {
+        // ignore if already owned or offline
+      }
+    })();
+  }, [authReady, authUser, profile?.id, profile?.name, profile?.nicknameKey]);
 
   // 3. Online Presence Heartbeat (every 5s + lifecycle events)
   useEffect(() => {
@@ -399,6 +492,7 @@ export function useCitySync({
             avatarId: String(v.avatarId || 'architect'),
             color: String(v.color || '#7548E8'),
             points: Number(v.points ?? 100),
+            level: typeof v.level === 'number' ? v.level : undefined,
             teamId: v.teamId ? String(v.teamId) : null,
             online: Boolean(v.online),
           };
@@ -1160,86 +1254,195 @@ export function useCitySync({
     connectionState,
   ]);
 
+  // Persist newly unlocked personal achievements into /users/{uid}.achievements
+  useEffect(() => {
+    if (!authReady || !authUser || !profile || !rawTeamsLoaded) return;
+    const { unlockedIds } = computePlayerStatsAndAchievements(profile, city.teams);
+    const savedSet = new Set(profile.achievements ?? []);
+    const hasNew = unlockedIds.some((id) => !savedSet.has(id));
+    if (!hasNew) return;
+    const nextKey = `${authUser.uid}:${unlockedIds.join(',')}`;
+    if (lastSyncedAchievementsKeyRef.current === nextKey) return;
+    lastSyncedAchievementsKeyRef.current = nextKey;
+    void updateDoc(doc(db, 'users', authUser.uid), {
+      achievements: unlockedIds,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
+  }, [authReady, authUser, profile, city.teams, rawTeamsLoaded]);
+
   // --- AUTH ACTIONS ---
+  const isNicknameUsedByLegacyPlayer = async (
+    nickKey: string,
+    selfUid?: string | null,
+  ): Promise<boolean> => {
+    if (!auth.currentUser) return false;
+    try {
+      const snap = await getDocs(collection(db, 'publicPlayers'));
+      for (const d of snap.docs) {
+        const uid = String(d.data().uid || d.id);
+        if (selfUid && uid === selfUid) continue;
+        const name = String(d.data().displayName || '');
+        if (name && toNicknameKey(name) === nickKey) {
+          return true;
+        }
+      }
+    } catch {
+      // Fallback to local state when offline
+      for (const p of publicPlayers) {
+        if (selfUid && p.uid === selfUid) continue;
+        if (toNicknameKey(p.displayName) === nickKey) return true;
+      }
+    }
+    return false;
+  };
+
+  const checkNicknameAvailability = useCallback(
+    async (rawName: string): Promise<{ available: boolean; reason?: string }> => {
+      const check = validateNickname(rawName);
+      if (!check.ok) {
+        return { available: false, reason: check.error };
+      }
+      const selfUid = auth.currentUser?.uid ?? null;
+      const curProfile = profileRef.current;
+      if (curProfile && selfUid === curProfile.id && toNicknameKey(curProfile.name) === check.key) {
+        return { available: true };
+      }
+      try {
+        const claimSnap = await getDoc(doc(db, 'usernames', check.key));
+        if (claimSnap.exists() && String(claimSnap.data().uid || '') !== selfUid) {
+          return { available: false, reason: 'Этот никнейм уже занят другим игроком.' };
+        }
+      } catch {
+        // Ignore transient network errors for live badge; final submit enforces transactionally
+        return { available: true };
+      }
+      if (selfUid) {
+        for (const p of publicPlayers) {
+          if (p.uid !== selfUid && toNicknameKey(p.displayName) === check.key) {
+            return { available: false, reason: 'Этот никнейм уже занят другим игроком.' };
+          }
+        }
+      }
+      return { available: true };
+    },
+    [publicPlayers],
+  );
+
   const createAccountRecords = async (
     uid: string,
-    params: { displayName: string; email: string; age: number; avatarId: string; color: string },
+    params: {
+      displayName: string;
+      email: string;
+      age: number;
+      avatarId: string;
+      color: string;
+      emailVerified?: boolean;
+    },
   ) => {
+    const nickCheck = validateNickname(params.displayName);
+    if (!nickCheck.ok) {
+      throw new Error(nickCheck.error);
+    }
+    const finalName = nickCheck.value;
+    const nickKey = nickCheck.key;
+
     const userRef = doc(db, 'users', uid);
     const pubRef = doc(db, 'publicPlayers', uid);
+    const nickRef = doc(db, 'usernames', nickKey);
 
-    let existingUserSnap;
-    let existingPubSnap;
-    try {
-      [existingUserSnap, existingPubSnap] = await Promise.all([getDoc(userRef), getDoc(pubRef)]);
-    } catch (err) {
-      handleFirestoreError(err, OperationType.GET, `users/${uid}`);
+    // Protect nicknames of existing legacy accounts that have not yet signed in to backfill /usernames
+    const usedByLegacy = await isNicknameUsedByLegacyPlayer(nickKey, uid);
+    if (usedByLegacy) {
+      throw new Error('Этот никнейм уже занят другим игроком. Выберите другой.');
     }
 
-    // Never recreate existing profile or re-grant the 100-point starter bonus on repeat sign-in
-    if (existingUserSnap.exists()) {
-      if (!existingPubSnap.exists()) {
-        const d = existingUserSnap.data();
-        try {
-          await setDoc(pubRef, {
+    const cleanEmail = sanitizeText(params.email, 120);
+    const safeAge = Math.max(6, Math.min(120, Math.round(Number(params.age) || 18)));
+    const safeAvatar = AVATARS.some((a) => a.id === params.avatarId) ? params.avatarId : 'architect';
+    const safeColor = PLAYER_COLORS.includes(params.color) ? params.color : PLAYER_COLORS[0];
+    const initialAchievements: PlayerAchievementId[] = params.emailVerified
+      ? ['first_steps', 'verified_email']
+      : ['first_steps'];
+
+    try {
+      return await runTransaction(db, async (tx) => {
+        const [existingUserSnap, existingPubSnap, existingNickSnap] = await Promise.all([
+          tx.get(userRef),
+          tx.get(pubRef),
+          tx.get(nickRef),
+        ]);
+
+        // Never recreate existing profile or re-grant the 100-point starter bonus on repeat sign-in
+        if (existingUserSnap.exists()) {
+          if (!existingPubSnap.exists()) {
+            const d = existingUserSnap.data();
+            tx.set(pubRef, {
+              uid,
+              displayName: String(d.displayName || 'Строитель'),
+              avatarId: String(d.avatarId || 'architect'),
+              color: String(d.color || '#7548E8'),
+              points: Number(d.points ?? 100),
+              level: Number(d.level ?? 1),
+              teamId: null,
+              online: true,
+              lastSeenAt: serverTimestamp(),
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          return false;
+        }
+
+        if (existingNickSnap.exists() && String(existingNickSnap.data().uid || '') !== uid) {
+          throw new Error('NICKNAME_TAKEN');
+        }
+
+        if (!existingNickSnap.exists()) {
+          tx.set(nickRef, {
+            key: nickKey,
             uid,
-            displayName: String(d.displayName || 'Строитель'),
-            avatarId: String(d.avatarId || 'architect'),
-            color: String(d.color || '#7548E8'),
-            points: Number(d.points ?? 100),
+            createdAt: serverTimestamp(),
+          });
+        }
+
+        tx.set(userRef, {
+          uid,
+          displayName: finalName,
+          nicknameKey: nickKey,
+          email: cleanEmail.length >= 3 ? cleanEmail : `${uid}@stroyka.local`,
+          age: safeAge,
+          avatarId: safeAvatar,
+          color: safeColor,
+          points: 100,
+          level: 1,
+          xp: 0,
+          achievements: initialAchievements,
+          role: 'player',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+
+        if (!existingPubSnap.exists()) {
+          tx.set(pubRef, {
+            uid,
+            displayName: finalName,
+            avatarId: safeAvatar,
+            color: safeColor,
+            points: 100,
+            level: 1,
             teamId: null,
             online: true,
             lastSeenAt: serverTimestamp(),
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, `publicPlayers/${uid}`);
         }
-      }
-      return false;
-    }
-
-    const cleanName = sanitizeText(params.displayName, 24);
-    const finalName = cleanName.length >= 2 ? cleanName : 'Строитель';
-    const cleanEmail = sanitizeText(params.email, 120);
-    const safeAge = Math.max(6, Math.min(120, Math.round(Number(params.age) || 18)));
-    const safeAvatar = AVATARS.some((a) => a.id === params.avatarId) ? params.avatarId : 'architect';
-    const safeColor = PLAYER_COLORS.includes(params.color) ? params.color : PLAYER_COLORS[0];
-
-    const batch = writeBatch(db);
-    batch.set(userRef, {
-      uid,
-      displayName: finalName,
-      email: cleanEmail.length >= 3 ? cleanEmail : `${uid}@stroyka.local`,
-      age: safeAge,
-      avatarId: safeAvatar,
-      color: safeColor,
-      points: 100,
-      level: 1,
-      xp: 0,
-      role: 'player',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    if (!existingPubSnap.exists()) {
-      batch.set(pubRef, {
-        uid,
-        displayName: finalName,
-        avatarId: safeAvatar,
-        color: safeColor,
-        points: 100,
-        teamId: null,
-        online: true,
-        lastSeenAt: serverTimestamp(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+        return true;
       });
-    }
-    try {
-      await batch.commit();
-      return true;
     } catch (err) {
+      if (err instanceof Error && err.message === 'NICKNAME_TAKEN') {
+        throw new Error('Этот никнейм уже занят другим игроком. Выберите другой.');
+      }
       handleFirestoreError(err, OperationType.WRITE, `users/${uid}`);
     }
   };
@@ -1257,34 +1460,47 @@ export function useCitySync({
       setAuthError('');
       creatingProfileUidRef.current = 'pending';
       try {
-        const cleanName = sanitizeText(params.displayName, 24);
-        if (cleanName.length < 2) {
-          throw new Error('Никнейм должен содержать минимум 2 символа.');
+        const nickCheck = validateNickname(params.displayName);
+        if (!nickCheck.ok) {
+          throw new Error(nickCheck.error);
         }
         const ageNum = Number(params.age);
         if (!Number.isFinite(ageNum) || ageNum < 6 || ageNum > 120) {
           throw new Error('Укажите возраст от 6 до 120 лет.');
         }
         const trimmedEmail = params.email.trim();
-        if (!trimmedEmail || !trimmedEmail.includes('@')) {
-          throw new Error('Укажите корректный Email.');
+        if (!isValidEmailAddress(trimmedEmail)) {
+          throw new Error('Укажите корректный Email (подойдёт любой почтовый сервис).');
         }
         if (params.password.length < 6) {
           throw new Error('Пароль должен содержать минимум 6 символов.');
         }
 
+        // Fast pre-check against /usernames before creating Firebase Auth account
+        const preClaim = await getDoc(doc(db, 'usernames', nickCheck.key)).catch(() => null);
+        if (preClaim?.exists()) {
+          throw new Error('Этот никнейм уже занят другим игроком. Выберите другой.');
+        }
+
         const cred = await createUserWithEmailAndPassword(auth, trimmedEmail, params.password);
         creatingProfileUidRef.current = cred.user.uid;
 
-        await updateAuthProfile(cred.user, { displayName: cleanName }).catch(() => {});
+        try {
+          await createAccountRecords(cred.user.uid, {
+            displayName: nickCheck.value,
+            email: cred.user.email || trimmedEmail,
+            age: ageNum,
+            avatarId: params.avatarId,
+            color: params.color,
+            emailVerified: cred.user.emailVerified,
+          });
+        } catch (profileErr) {
+          // Roll back freshly created Auth user if nickname collided or DB write failed so no orphan account stays
+          await deleteUser(cred.user).catch(() => signOut(auth).catch(() => {}));
+          throw profileErr;
+        }
 
-        await createAccountRecords(cred.user.uid, {
-          displayName: cleanName,
-          email: cred.user.email || trimmedEmail,
-          age: ageNum,
-          avatarId: params.avatarId,
-          color: params.color,
-        });
+        await updateAuthProfile(cred.user, { displayName: nickCheck.value }).catch(() => {});
 
         let verificationSent = false;
         try {
@@ -1312,7 +1528,9 @@ export function useCitySync({
     setAuthError('');
     try {
       const trimmedEmail = email.trim();
-      if (!trimmedEmail) throw new Error('Введите Email.');
+      if (!isValidEmailAddress(trimmedEmail)) {
+        throw new Error('Введите корректный Email.');
+      }
       if (!password) throw new Error('Введите пароль.');
       await signInWithEmailAndPassword(auth, trimmedEmail, password);
     } catch (err) {
@@ -1328,7 +1546,7 @@ export function useCitySync({
     setAuthError('');
     try {
       const trimmedEmail = email.trim();
-      if (!trimmedEmail || !trimmedEmail.includes('@')) {
+      if (!isValidEmailAddress(trimmedEmail)) {
         throw new Error('Укажите корректный Email для сброса пароля.');
       }
       await sendPasswordResetEmail(auth, trimmedEmail);
@@ -1347,8 +1565,9 @@ export function useCitySync({
     try {
       await sendEmailVerification(auth.currentUser);
     } catch (err) {
-      setAuthError(mapAuthErrorMessage(err));
-      throw err;
+      const msg = mapAuthErrorMessage(err);
+      setAuthError(msg);
+      throw new Error(msg);
     } finally {
       setAuthBusy(false);
     }
@@ -1399,21 +1618,22 @@ export function useCitySync({
       setAuthBusy(true);
       setAuthError('');
       try {
-        const cleanName = sanitizeText(params.displayName, 24);
-        if (cleanName.length < 2) {
-          throw new Error('Никнейм должен содержать минимум 2 символа.');
+        const nickCheck = validateNickname(params.displayName);
+        if (!nickCheck.ok) {
+          throw new Error(nickCheck.error);
         }
         const ageNum = Number(params.age);
         if (!Number.isFinite(ageNum) || ageNum < 6 || ageNum > 120) {
           throw new Error('Укажите возраст от 6 до 120 лет.');
         }
-        await updateAuthProfile(auth.currentUser, { displayName: cleanName }).catch(() => {});
         await createAccountRecords(auth.currentUser.uid, {
           ...params,
-          displayName: cleanName,
+          displayName: nickCheck.value,
           email: auth.currentUser.email || params.email,
           age: ageNum,
+          emailVerified: auth.currentUser.emailVerified,
         });
+        await updateAuthProfile(auth.currentUser, { displayName: nickCheck.value }).catch(() => {});
         setNeedsProfileSetup(false);
       } catch (err) {
         setAuthError(mapAuthErrorMessage(err));
@@ -1433,50 +1653,118 @@ export function useCitySync({
         updatedAt: serverTimestamp(),
       }).catch(() => {});
     }
+    setAuthError('');
     await signOut(auth);
   }, []);
 
-  const updateProfile = useCallback(async (next: Partial<Pick<PlayerProfile, 'name' | 'age' | 'avatarId' | 'color'>>) => {
-    const cur = profileRef.current;
-    if (!cur) return;
-    const displayName = sanitizeText(next.name ?? cur.name, 24);
-    const finalName = displayName.length >= 2 ? displayName : cur.name;
-    const age = Math.max(6, Math.min(120, Math.round(Number(next.age ?? cur.age))));
-    const avatarId = next.avatarId ?? cur.avatarId;
-    const color = next.color ?? cur.color;
+  const updateProfile = useCallback(
+    async (next: Partial<Pick<PlayerProfile, 'name' | 'age' | 'avatarId' | 'color'>>) => {
+      const cur = profileRef.current;
+      if (!cur) return;
 
-    if (auth.currentUser && finalName !== cur.name) {
-      void updateAuthProfile(auth.currentUser, { displayName: finalName }).catch(() => {});
-    }
+      let finalName = cur.name;
+      let nextNickKey = cur.nicknameKey || toNicknameKey(cur.name);
+      const isRenaming = typeof next.name === 'string' && next.name.trim() !== cur.name.trim();
 
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'users', cur.id), {
-      displayName: finalName,
-      age,
-      avatarId,
-      color,
-      updatedAt: serverTimestamp(),
-    });
-    batch.update(doc(db, 'publicPlayers', cur.id), {
-      displayName: finalName,
-      avatarId,
-      color,
-      updatedAt: serverTimestamp(),
-    });
-    if (myTeamIdFromMembers) {
-      batch.update(doc(db, 'teams', myTeamIdFromMembers, 'members', cur.id), {
-        name: finalName,
-        avatarId,
-        color,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    try {
-      await batch.commit();
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${cur.id}`);
-    }
-  }, [myTeamIdFromMembers]);
+      if (typeof next.name === 'string') {
+        const nickCheck = validateNickname(next.name);
+        if (!nickCheck.ok) {
+          throw new Error(nickCheck.error);
+        }
+        finalName = nickCheck.value;
+        nextNickKey = nickCheck.key;
+      }
+
+      const rawAge = next.age !== undefined ? Number(next.age) : cur.age;
+      if (!Number.isFinite(rawAge) || rawAge < 6 || rawAge > 120) {
+        throw new Error('Укажите возраст от 6 до 120 лет.');
+      }
+      const age = Math.round(rawAge);
+      const avatarId =
+        next.avatarId && AVATARS.some((a) => a.id === next.avatarId) ? next.avatarId : cur.avatarId;
+      const color =
+        next.color && PLAYER_COLORS.includes(next.color) ? next.color : cur.color;
+
+      const oldNickKey = cur.nicknameKey || toNicknameKey(cur.name);
+      const keyChanged = Boolean(nextNickKey && oldNickKey !== nextNickKey);
+      const wantsNickTransaction = typeof next.name === 'string' && (isRenaming || keyChanged);
+
+      if (wantsNickTransaction) {
+        const usedByLegacy = await isNicknameUsedByLegacyPlayer(nextNickKey, cur.id);
+        if (usedByLegacy) {
+          throw new Error('Этот никнейм уже занят другим игроком. Выберите другой.');
+        }
+      }
+
+      const userRef = doc(db, 'users', cur.id);
+      const pubRef = doc(db, 'publicPlayers', cur.id);
+      const memberRef = myTeamIdFromMembers
+        ? doc(db, 'teams', myTeamIdFromMembers, 'members', cur.id)
+        : null;
+      const newClaimRef = wantsNickTransaction && nextNickKey ? doc(db, 'usernames', nextNickKey) : null;
+      const oldClaimRef = wantsNickTransaction && keyChanged && oldNickKey ? doc(db, 'usernames', oldNickKey) : null;
+
+      try {
+        await runTransaction(db, async (tx) => {
+          const [newClaimSnap, oldClaimSnap, memberSnap] = await Promise.all([
+            newClaimRef ? tx.get(newClaimRef) : Promise.resolve(null),
+            oldClaimRef ? tx.get(oldClaimRef) : Promise.resolve(null),
+            memberRef ? tx.get(memberRef) : Promise.resolve(null),
+          ]);
+
+          if (newClaimSnap && newClaimSnap.exists() && String(newClaimSnap.data().uid || '') !== cur.id) {
+            throw new Error('NICKNAME_TAKEN');
+          }
+
+          if (newClaimRef && (!newClaimSnap || !newClaimSnap.exists())) {
+            tx.set(newClaimRef, {
+              key: nextNickKey,
+              uid: cur.id,
+              createdAt: serverTimestamp(),
+            });
+          }
+
+          if (oldClaimRef && oldClaimSnap?.exists() && String(oldClaimSnap.data().uid || '') === cur.id) {
+            tx.delete(oldClaimRef);
+          }
+
+          tx.update(userRef, {
+            displayName: finalName,
+            ...(wantsNickTransaction && nextNickKey ? { nicknameKey: nextNickKey } : {}),
+            age,
+            avatarId,
+            color,
+            updatedAt: serverTimestamp(),
+          });
+          tx.update(pubRef, {
+            displayName: finalName,
+            avatarId,
+            color,
+            level: cur.level ?? 1,
+            updatedAt: serverTimestamp(),
+          });
+          if (memberRef && memberSnap?.exists()) {
+            tx.update(memberRef, {
+              name: finalName,
+              avatarId,
+              color,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        });
+
+        if (auth.currentUser && finalName !== cur.name) {
+          void updateAuthProfile(auth.currentUser, { displayName: finalName }).catch(() => {});
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === 'NICKNAME_TAKEN') {
+          throw new Error('Этот никнейм уже занят другим игроком. Выберите другой.');
+        }
+        throw new Error(mapAuthErrorMessage(err));
+      }
+    },
+    [myTeamIdFromMembers],
+  );
 
   // Helper to append a ScoreLog entry
   const writeScoreLog = (
@@ -3093,7 +3381,8 @@ export function useCitySync({
         }
 
         const uid = currentUser.uid;
-        const currentTeam = city.teams.find((t) => t.members.some((m) => m.id === uid));
+        const latestTeams = cityRef.current?.teams ?? city.teams;
+        const currentTeam = latestTeams.find((t) => t.members.some((m) => m.id === uid));
 
         // 1. Delete user's own team chat messages BEFORE leaving the team (while isTeamMember is still true)
         if (currentTeam) {
@@ -3108,7 +3397,7 @@ export function useCitySync({
         }
 
         // 2. Remove pending joinRequests, likes/votes, and anonymize remaining blocks
-        for (const t of city.teams) {
+        for (const t of latestTeams) {
           if (t.joinRequests.some((r) => r.playerId === uid)) {
             await deleteDoc(doc(db, 'teams', t.id, 'joinRequests', uid)).catch(() => {});
           }
@@ -3141,12 +3430,20 @@ export function useCitySync({
           }
         }
 
-        // 3. Delete incoming/outgoing pending invites
+        // 4. Delete incoming AND outgoing invites
         for (const inv of incomingInvites) {
           await deleteDoc(doc(db, 'teams', inv.teamId, 'invites', inv.id)).catch(() => {});
         }
+        const outgoingInvSnap = await getDocs(
+          query(collectionGroup(db, 'invites'), where('fromUid', '==', uid)),
+        ).catch(() => null);
+        if (outgoingInvSnap) {
+          for (const d of outgoingInvSnap.docs) {
+            await deleteDoc(d.ref).catch(() => {});
+          }
+        }
 
-        // 4. Delete user's own global cityChat messages
+        // 5. Delete user's own global cityChat messages
         const cityChatSnap = await getDocs(
           query(collection(db, 'cityChat'), where('playerId', '==', uid)),
         ).catch(() => null);
@@ -3156,13 +3453,25 @@ export function useCitySync({
           }
         }
 
-        // 5. Delete personal profile & public player card
+        // 6. Release unique nickname claim(s) so deleted nickname can be reused
+        const candidateNickKeys = Array.from(
+          new Set([p.nicknameKey, toNicknameKey(p.name)].filter((k): k is string => Boolean(k))),
+        );
+        for (const k of candidateNickKeys) {
+          const claimRef = doc(db, 'usernames', k);
+          const claimSnap = await getDoc(claimRef).catch(() => null);
+          if (claimSnap?.exists() && String(claimSnap.data().uid || '') === uid) {
+            await deleteDoc(claimRef).catch(() => {});
+          }
+        }
+
+        // 7. Delete personal profile & public player card
         const finalBatch = writeBatch(db);
         finalBatch.delete(doc(db, 'users', uid));
         finalBatch.delete(doc(db, 'publicPlayers', uid));
         await finalBatch.commit();
 
-        // 6. Permanently delete account from Firebase Authentication
+        // 8. Permanently delete account from Firebase Authentication
         await deleteUser(currentUser);
       } catch (err) {
         const msg = mapAuthErrorMessage(err);
@@ -3771,6 +4080,7 @@ export function useCitySync({
     resolveExistingTeamId,
     city,
     incomingInvites,
+    checkNicknameAvailability,
     registerWithEmail,
     loginWithEmail,
     sendPasswordReset,

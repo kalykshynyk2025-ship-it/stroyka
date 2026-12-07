@@ -1,12 +1,15 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Award,
+  Box,
   CheckCircle2,
+  Coins,
   Crown,
   Eye,
   EyeOff,
   History,
+  Home,
   KeyRound,
   Layers,
   LogIn,
@@ -17,9 +20,12 @@ import {
   Settings,
   ShieldCheck,
   ShoppingBag,
+  Star,
+  Target,
   Trash2,
   User,
   UserPlus,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -27,13 +33,18 @@ import {
 import {
   AVATARS,
   BUILDING_ELEMENTS,
+  computePlayerStatsAndAchievements,
   MATERIALS_3D,
+  PLAYER_ACHIEVEMENTS,
   PLAYER_COLORS,
+  toNicknameKey,
+  validateNickname,
 } from '../../shared/catalog.ts';
 import type {
   CityState,
   HouseMilestone,
   MaterialStockKey,
+  PlayerAchievementDef,
   PlayerProfile,
   PublicPlayer,
   TeamData,
@@ -64,6 +75,7 @@ interface HomeScreenProps {
   city: CityState;
   myTeam: TeamData | null;
   incomingInvites: TeamInvite[];
+  onCheckNickname: (name: string) => Promise<{ available: boolean; reason?: string }>;
   onRegisterEmail: (params: {
     displayName: string;
     email: string;
@@ -121,6 +133,37 @@ type ModalKind =
   | 'invites'
   | 'shop';
 
+type NickCheckState = {
+  state: 'idle' | 'checking' | 'available' | 'taken';
+  reason?: string;
+};
+
+function renderAchievementIcon(icon: PlayerAchievementDef['icon'], unlocked: boolean) {
+  const cls = `w-4 h-4 shrink-0 ${unlocked ? 'text-[#7548E8]' : 'text-slate-400'}`;
+  switch (icon) {
+    case 'star':
+      return <Star className={cls} />;
+    case 'mail':
+      return <Mail className={cls} />;
+    case 'users':
+      return <Users className={cls} />;
+    case 'crown':
+      return <Crown className={cls} />;
+    case 'box':
+      return <Box className={cls} />;
+    case 'layers':
+      return <Layers className={cls} />;
+    case 'target':
+      return <Target className={cls} />;
+    case 'home':
+      return <Home className={cls} />;
+    case 'coins':
+      return <Coins className={cls} />;
+    default:
+      return <Award className={cls} />;
+  }
+}
+
 export const HomeScreen: React.FC<HomeScreenProps> = ({
   authReady,
   isAuthenticated,
@@ -132,6 +175,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   city,
   myTeam,
   incomingInvites,
+  onCheckNickname,
   onRegisterEmail,
   onLoginEmail,
   onSendPasswordReset,
@@ -167,9 +211,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [regEmail, setRegEmail] = useState('');
   const [regAge, setRegAge] = useState('18');
   const [regPassword, setRegPassword] = useState('');
+  const [regPasswordConfirm, setRegPasswordConfirm] = useState('');
+  const [localRegError, setLocalRegError] = useState('');
   const [showRegPass, setShowRegPass] = useState(false);
   const [regAvatar, setRegAvatar] = useState('architect');
   const [regColor, setRegColor] = useState(PLAYER_COLORS[0]);
+  const [regNickStatus, setRegNickStatus] = useState<NickCheckState>({ state: 'idle' });
 
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
@@ -178,13 +225,20 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const [resetEmail, setResetEmail] = useState('');
   const [resetSentMessage, setResetSentMessage] = useState('');
   const [verificationNotice, setVerificationNotice] = useState('');
+  const [verifyBannerDismissed, setVerifyBannerDismissed] = useState(false);
+  const [resendCooldownSec, setResendCooldownSec] = useState(0);
 
   // Profile edit & account deletion state
   const [editName, setEditName] = useState('');
   const [editAge, setEditAge] = useState('18');
+  const [editNickStatus, setEditNickStatus] = useState<NickCheckState>({ state: 'idle' });
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState('');
+  const [profileResetMsg, setProfileResetMsg] = useState('');
   const [deleteStepOpen, setDeleteStepOpen] = useState(false);
   const [deleteConfirmPhrase, setDeleteConfirmPhrase] = useState('');
   const [deletePassword, setDeletePassword] = useState('');
+  const [showDeletePass, setShowDeletePass] = useState(false);
   const [deleteError, setDeleteError] = useState('');
 
   const [soundMuted, setSoundMuted] = useState<boolean>(() => soundEngine.isMuted());
@@ -211,8 +265,93 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     if (profile) {
       setEditName(profile.name);
       setEditAge(String(profile.age));
+      setProfileError('');
+      setEditNickStatus({ state: 'idle' });
+      if (profile.emailVerified) {
+        setVerificationNotice('');
+      }
+    } else {
+      setVerificationNotice('');
+      setVerifyBannerDismissed(false);
+      setProfileResetMsg('');
+      setProfileError('');
+      setDeleteStepOpen(false);
     }
-  }, [profile]);
+  }, [profile?.id, profile?.name, profile?.age, profile?.emailVerified]);
+
+  useEffect(() => {
+    if (resendCooldownSec <= 0) return;
+    const t = window.setTimeout(() => setResendCooldownSec((s) => Math.max(0, s - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldownSec]);
+
+  // Debounced live nickname check for registration & Google profile setup
+  useEffect(() => {
+    const active = needsProfileSetup || (modal === 'auth' && authTab === 'register');
+    if (!active) return;
+    const trimmed = regName.trim();
+    if (!trimmed) {
+      setRegNickStatus({ state: 'idle' });
+      return;
+    }
+    const local = validateNickname(trimmed);
+    if (!local.ok) {
+      setRegNickStatus({ state: 'taken', reason: local.error });
+      return;
+    }
+    let cancelled = false;
+    setRegNickStatus({ state: 'checking' });
+    const timer = window.setTimeout(() => {
+      void onCheckNickname(trimmed).then((res) => {
+        if (cancelled) return;
+        setRegNickStatus(
+          res.available
+            ? { state: 'available' }
+            : { state: 'taken', reason: res.reason || 'Этот никнейм уже занят.' },
+        );
+      });
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [regName, modal, authTab, needsProfileSetup, onCheckNickname]);
+
+  // Debounced live nickname check for profile edit modal
+  useEffect(() => {
+    if (modal !== 'profile' || !profile) return;
+    const trimmed = editName.trim();
+    if (!trimmed) {
+      setEditNickStatus({ state: 'taken', reason: 'Никнейм не может быть пустым.' });
+      return;
+    }
+    if (toNicknameKey(trimmed) === toNicknameKey(profile.name)) {
+      const local = validateNickname(trimmed);
+      setEditNickStatus(local.ok ? { state: 'idle' } : { state: 'taken', reason: local.error });
+      return;
+    }
+    const local = validateNickname(trimmed);
+    if (!local.ok) {
+      setEditNickStatus({ state: 'taken', reason: local.error });
+      return;
+    }
+    let cancelled = false;
+    setEditNickStatus({ state: 'checking' });
+    const timer = window.setTimeout(() => {
+      void onCheckNickname(trimmed).then((res) => {
+        if (cancelled) return;
+        setEditNickStatus(
+          res.available
+            ? { state: 'available' }
+            : { state: 'taken', reason: res.reason || 'Этот никнейм уже занят.' },
+        );
+      });
+    }, 320);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [editName, modal, profile, onCheckNickname]);
 
   const showToast = (msg: string) => {
     setToastMsg(msg);
@@ -259,6 +398,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setLocalRegError('');
+    if (regPassword !== regPasswordConfirm) {
+      setLocalRegError('Пароли не совпадают. Проверьте ввод.');
+      return;
+    }
+    if (regNickStatus.state === 'taken') {
+      setLocalRegError(regNickStatus.reason || 'Этот никнейм уже занят.');
+      return;
+    }
     try {
       const res = await onRegisterEmail({
         displayName: regName,
@@ -268,12 +416,15 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
         avatarId: regAvatar,
         color: regColor,
       });
+      setRegPassword('');
+      setRegPasswordConfirm('');
+      setVerifyBannerDismissed(false);
       setModal(null);
       soundEngine.playChime();
       showToast(
         res.verificationSent
           ? 'Аккаунт создан (+100 баллов)! Письмо для подтверждения отправлено на ваш Email.'
-          : 'Аккаунт создан (+100 баллов)!',
+          : 'Аккаунт создан (+100 баллов)! Подтвердите Email в профиле.',
       );
     } catch {
       // handled in authError
@@ -284,6 +435,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     e.preventDefault();
     try {
       await onLoginEmail(loginEmail, loginPassword);
+      setLoginPassword('');
       setModal(null);
       soundEngine.playPlace(true);
       showToast('С возвращением в стройку!');
@@ -298,10 +450,38 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
     try {
       await onSendPasswordReset(resetEmail);
       setResetSentMessage(
-        `Письмо для сброса пароля отправлено на ${resetEmail.trim()}. Проверьте «Входящие» и «Спам».`,
+        `Если аккаунт с адресом ${resetEmail.trim()} зарегистрирован, письмо для сброса пароля отправлено. Проверьте «Входящие» и «Спам».`,
       );
     } catch {
       // handled in authError
+    }
+  };
+
+  const handleResendVerificationClick = async () => {
+    if (resendCooldownSec > 0 || authBusy) return;
+    setVerificationNotice('');
+    try {
+      await onResendVerification();
+      setResendCooldownSec(30);
+      setVerificationNotice('Письмо для подтверждения отправлено! Проверьте «Входящие» и «Спам».');
+      showToast('Письмо для подтверждения отправлено на Email.');
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Не удалось отправить письмо сейчас — попробуйте чуть позже.';
+      setVerificationNotice(msg);
+    }
+  };
+
+  const handleRefreshVerificationClick = async () => {
+    if (authBusy) return;
+    const ok = await onRefreshVerification();
+    if (ok) {
+      setVerificationNotice('Email успешно подтверждён!');
+      showToast('Email подтверждён! Открыто достижение.');
+    } else {
+      setVerificationNotice('Пока не подтверждён — перейдите по ссылке из письма и нажмите ещё раз.');
     }
   };
 
@@ -352,7 +532,12 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
   const otherPlayers = city.onlinePlayers.filter((op) => op.uid !== profile?.id);
   const onlineCount = otherPlayers.filter((op) => op.online).length;
   const playerLevel = profile?.level ?? 1;
-  const playerXpPct = Math.min(100, ((profile?.xp ?? 0) % 250) / 2.5);
+  const playerXpInLevel = (profile?.xp ?? 0) % 250;
+  const playerXpPct = Math.min(100, playerXpInLevel / 2.5);
+  const playerStats = useMemo(
+    () => (profile ? computePlayerStatsAndAchievements(profile, city.teams) : null),
+    [profile, city.teams],
+  );
 
   return (
     <div className="relative min-h-screen w-full overflow-x-hidden flex flex-col justify-between select-none">
@@ -377,10 +562,23 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
             {profile ? (
               <button
-                onClick={() => setModal('profile')}
+                onClick={() => {
+                  setProfileError('');
+                  setProfileResetMsg('');
+                  setModal('profile');
+                }}
+                title={profile.emailVerified ? 'Открыть профиль игрока' : 'Профиль (подтвердите Email)'}
                 className="flex items-center gap-2.5 bg-[#F5E8D0]/[0.94] hover:bg-[#FAF1E0] border-2 border-white/80 rounded-2xl px-3 py-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] transition-transform hover:scale-[1.02] cursor-pointer"
               >
-                <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={34} />
+                <div className="relative shrink-0">
+                  <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={34} />
+                  {!profile.emailVerified && (
+                    <span
+                      title="Email не подтверждён"
+                      className="absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full bg-amber-400 border-2 border-white"
+                    />
+                  )}
+                </div>
                 <div className="text-left min-w-0">
                   <div className="font-display text-sm font-extrabold text-[#2E1065] leading-tight truncate max-w-[110px] sm:max-w-[160px]">
                     {profile.name}
@@ -519,6 +717,47 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Non-blocking Email Verification Banner */}
+        {profile && !profile.emailVerified && !verifyBannerDismissed && (
+          <div className="max-w-[1360px] mx-auto mt-2.5">
+            <div className="bg-amber-50/[0.96] border-2 border-amber-300 rounded-2xl px-3.5 py-2 shadow-sm flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-950 font-bold min-w-0">
+                <Mail className="w-4 h-4 text-amber-600 shrink-0" />
+                <span className="truncate">
+                  Подтвердите Email <strong>{profile.email}</strong> (проверьте «Входящие» и «Спам»).
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={authBusy || resendCooldownSec > 0}
+                  onClick={() => void handleResendVerificationClick()}
+                  className="px-2.5 py-1 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-[11px] disabled:opacity-55 cursor-pointer"
+                >
+                  {resendCooldownSec > 0 ? `Повтор через ${resendCooldownSec}с` : 'Отправить письмо'}
+                </button>
+                <button
+                  type="button"
+                  disabled={authBusy}
+                  onClick={() => void handleRefreshVerificationClick()}
+                  className="px-2.5 py-1 rounded-xl bg-white border border-amber-400 text-[#2E1065] font-display font-extrabold text-[11px] inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Я подтвердил(а)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVerifyBannerDismissed(true)}
+                  aria-label="Скрыть напоминание"
+                  className="p-1 rounded-lg text-amber-800 hover:bg-amber-200/60 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* CENTER HERO ACTION CLUSTER */}
@@ -771,9 +1010,9 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
             </div>
 
             <div className="p-5 sm:p-6 space-y-4 max-h-[82dvh] overflow-y-auto thin-scroll">
-              {authError && (
+              {(authError || localRegError) && (
                 <div className="p-3 rounded-2xl bg-rose-100 border border-rose-300 text-xs font-bold text-rose-800 leading-relaxed">
-                  {authError}
+                  {localRegError || authError}
                 </div>
               )}
 
@@ -787,7 +1026,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                   <div className="grid grid-cols-3 gap-2">
                     <div className="col-span-2">
                       <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                        Никнейм (от 2 симв.)
+                        Уникальный никнейм (2–24)
                       </label>
                       <input
                         type="text"
@@ -796,9 +1035,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                         maxLength={24}
                         autoComplete="nickname"
                         value={regName}
-                        onChange={(e) => setRegName(e.target.value)}
+                        onChange={(e) => {
+                          setLocalRegError('');
+                          onClearAuthError();
+                          setRegName(e.target.value);
+                        }}
                         placeholder="Например: Максим"
-                        className="w-full px-3 py-2.5 rounded-xl bg-white border-2 border-[#7548E8]/20 font-bold text-base sm:text-sm"
+                        className={`w-full px-3 py-2.5 rounded-xl bg-white border-2 font-bold text-base sm:text-sm ${
+                          regNickStatus.state === 'taken'
+                            ? 'border-rose-400'
+                            : regNickStatus.state === 'available'
+                              ? 'border-emerald-400'
+                              : 'border-[#7548E8]/20'
+                        }`}
                       />
                     </div>
                     <div>
@@ -817,6 +1066,31 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       />
                     </div>
                   </div>
+                  {regNickStatus.state !== 'idle' && (
+                    <div
+                      className={`text-[11px] font-bold flex items-center gap-1 -mt-1 ${
+                        regNickStatus.state === 'available'
+                          ? 'text-emerald-700'
+                          : regNickStatus.state === 'taken'
+                            ? 'text-rose-700'
+                            : 'text-slate-500'
+                      }`}
+                    >
+                      {regNickStatus.state === 'checking' && <span>Проверяем доступность никнейма...</span>}
+                      {regNickStatus.state === 'available' && (
+                        <>
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Никнейм свободен</span>
+                        </>
+                      )}
+                      {regNickStatus.state === 'taken' && (
+                        <>
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>{regNickStatus.reason}</span>
+                        </>
+                      )}
+                    </div>
+                  )}
 
                   <div>
                     <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
@@ -855,8 +1129,8 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
                   <button
                     type="submit"
-                    disabled={authBusy}
-                    className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                    disabled={authBusy || regNickStatus.state === 'taken' || regNickStatus.state === 'checking'}
+                    className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer disabled:opacity-55"
                   >
                     {authBusy ? 'Сохранение...' : 'Начать игру (+100 баллов)'}
                   </button>
@@ -887,8 +1161,11 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       required
                       autoComplete="email"
                       value={resetEmail}
-                      onChange={(e) => setResetEmail(e.target.value)}
-                      placeholder="name@example.com"
+                      onChange={(e) => {
+                        onClearAuthError();
+                        setResetEmail(e.target.value);
+                      }}
+                      placeholder="name@yandex.ru, mail.ru, gmail.com..."
                       className="w-full px-3 py-2.5 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                     />
                   </div>
@@ -909,6 +1186,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     type="button"
                     onClick={() => {
                       onClearAuthError();
+                      setLocalRegError('');
                       setResetSentMessage('');
                       setAuthTab('login');
                     }}
@@ -924,6 +1202,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       type="button"
                       onClick={() => {
                         onClearAuthError();
+                        setLocalRegError('');
                         setAuthTab('register');
                       }}
                       className={`flex-1 min-h-[38px] py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
@@ -936,6 +1215,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       type="button"
                       onClick={() => {
                         onClearAuthError();
+                        setLocalRegError('');
                         setAuthTab('login');
                       }}
                       className={`flex-1 min-h-[38px] py-2 rounded-xl font-display font-extrabold text-xs cursor-pointer ${
@@ -951,7 +1231,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       <div className="grid grid-cols-3 gap-2">
                         <div className="col-span-2">
                           <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                            Имя / Никнейм
+                            Уникальный никнейм
                           </label>
                           <input
                             type="text"
@@ -960,9 +1240,19 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                             maxLength={24}
                             autoComplete="nickname"
                             value={regName}
-                            onChange={(e) => setRegName(e.target.value)}
-                            placeholder="Иван"
-                            className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                            onChange={(e) => {
+                              setLocalRegError('');
+                              onClearAuthError();
+                              setRegName(e.target.value);
+                            }}
+                            placeholder="Архитектор_01"
+                            className={`w-full px-3 py-2 rounded-xl bg-white border font-bold text-base sm:text-sm ${
+                              regNickStatus.state === 'taken'
+                                ? 'border-rose-400'
+                                : regNickStatus.state === 'available'
+                                  ? 'border-emerald-400'
+                                  : 'border-[#7548E8]/25'
+                            }`}
                           />
                         </div>
                         <div>
@@ -981,44 +1271,107 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           />
                         </div>
                       </div>
+                      {regNickStatus.state !== 'idle' && (
+                        <div
+                          className={`text-[11px] font-bold flex items-center gap-1 -mt-1.5 ${
+                            regNickStatus.state === 'available'
+                              ? 'text-emerald-700'
+                              : regNickStatus.state === 'taken'
+                                ? 'text-rose-700'
+                                : 'text-slate-500'
+                          }`}
+                        >
+                          {regNickStatus.state === 'checking' && <span>Проверяем никнейм...</span>}
+                          {regNickStatus.state === 'available' && (
+                            <>
+                              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              <span>Никнейм свободен</span>
+                            </>
+                          )}
+                          {regNickStatus.state === 'taken' && (
+                            <>
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>{regNickStatus.reason}</span>
+                            </>
+                          )}
+                        </div>
+                      )}
                       <div>
                         <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                          Email
+                          Email (любой почтовый сервис)
                         </label>
                         <input
                           type="email"
                           required
                           autoComplete="email"
                           value={regEmail}
-                          onChange={(e) => setRegEmail(e.target.value)}
-                          placeholder="name@example.com"
+                          onChange={(e) => {
+                            setLocalRegError('');
+                            onClearAuthError();
+                            setRegEmail(e.target.value);
+                          }}
+                          placeholder="name@yandex.ru, mail.ru, gmail.com..."
                           className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
                         />
+                        <p className="text-[10px] text-slate-600 mt-0.5">
+                          Подходит любая почта — после регистрации придёт письмо подтверждения.
+                        </p>
                       </div>
-                      <div>
-                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                          Пароль (мин. 6 символов)
-                        </label>
-                        <div className="relative">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                          <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                            Пароль (мин. 6 симв.)
+                          </label>
+                          <div className="relative">
+                            <input
+                              type={showRegPass ? 'text' : 'password'}
+                              required
+                              minLength={6}
+                              autoComplete="new-password"
+                              value={regPassword}
+                              onChange={(e) => {
+                                setLocalRegError('');
+                                setRegPassword(e.target.value);
+                              }}
+                              className="w-full pl-3 pr-9 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowRegPass((v) => !v)}
+                              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#7548E8] cursor-pointer"
+                              aria-label="Показать пароль"
+                            >
+                              {showRegPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                            </button>
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                            Повторите пароль
+                          </label>
                           <input
                             type={showRegPass ? 'text' : 'password'}
                             required
                             minLength={6}
                             autoComplete="new-password"
-                            value={regPassword}
-                            onChange={(e) => setRegPassword(e.target.value)}
-                            className="w-full pl-3 pr-10 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                            value={regPasswordConfirm}
+                            onChange={(e) => {
+                              setLocalRegError('');
+                              setRegPasswordConfirm(e.target.value);
+                            }}
+                            className={`w-full px-3 py-2 rounded-xl bg-white border font-bold text-base sm:text-sm ${
+                              regPasswordConfirm && regPassword !== regPasswordConfirm
+                                ? 'border-rose-400'
+                                : 'border-[#7548E8]/25'
+                            }`}
                           />
-                          <button
-                            type="button"
-                            onClick={() => setShowRegPass((v) => !v)}
-                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#7548E8] cursor-pointer"
-                            aria-label="Показать пароль"
-                          >
-                            {showRegPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                          </button>
                         </div>
                       </div>
+                      {regPasswordConfirm && regPassword !== regPasswordConfirm && (
+                        <p className="text-[11px] font-bold text-rose-700 -mt-1.5">
+                          Пароли не совпадают
+                        </p>
+                      )}
                       <div>
                         <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
                           Аватар и цвет блоков
@@ -1056,8 +1409,13 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
 
                       <button
                         type="submit"
-                        disabled={authBusy}
-                        className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
+                        disabled={
+                          authBusy ||
+                          regNickStatus.state === 'taken' ||
+                          regNickStatus.state === 'checking' ||
+                          (Boolean(regPasswordConfirm) && regPassword !== regPasswordConfirm)
+                        }
+                        className="w-full min-h-[44px] py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer disabled:opacity-55"
                       >
                         {authBusy ? 'Регистрация...' : 'Создать аккаунт (+100 баллов)'}
                       </button>
@@ -1251,19 +1609,21 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                 </div>
               )}
 
-              {modal === 'profile' && profile && (
+              {modal === 'profile' && profile && playerStats && (
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-4 bg-white/85 rounded-2xl p-4">
-                    <div className="flex items-center gap-3">
-                      <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={52} />
-                      <div>
-                        <div className="font-display font-black text-lg text-[#2E1065]">
-                          {profile.name} ({profile.age} л.)
+                  {/* Profile Header Card */}
+                  <div className="flex items-center justify-between gap-3 bg-white/90 rounded-2xl p-4 border border-[#7548E8]/15">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <PlayerAvatar avatarId={profile.avatarId} color={profile.color} size={56} />
+                      <div className="min-w-0">
+                        <div className="font-display font-black text-lg text-[#2E1065] truncate">
+                          {profile.name}{' '}
+                          <span className="text-xs font-bold text-slate-500">({profile.age} л.)</span>
                         </div>
-                        <div className="text-xs font-bold text-[#7548E8]">
-                          {profile.email} · {profile.points} баллов
+                        <div className="text-xs font-bold text-[#7548E8] truncate">
+                          {profile.email}
                         </div>
-                        <div className="mt-1 flex items-center gap-1.5">
+                        <div className="mt-1 flex flex-wrap items-center gap-2">
                           {profile.emailVerified ? (
                             <span className="inline-flex items-center gap-1 text-[11px] font-extrabold text-emerald-700">
                               <CheckCircle2 className="w-3.5 h-3.5" />
@@ -1275,25 +1635,74 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                               Email не подтверждён
                             </span>
                           )}
+                          {myTeam && (
+                            <span className="text-[11px] font-bold text-slate-600 truncate">
+                              · Команда «{myTeam.name}»
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
                     <button
+                      type="button"
                       onClick={async () => {
+                        setDeleteStepOpen(false);
+                        setProfileError('');
+                        setProfileResetMsg('');
                         await onLogout();
                         setModal(null);
+                        showToast('Вы вышли из аккаунта.');
                       }}
-                      className="px-3 py-2 rounded-xl bg-rose-100 text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer shrink-0"
+                      className="px-3 py-2 rounded-xl bg-rose-100 hover:bg-rose-200 text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 cursor-pointer shrink-0"
                     >
                       <LogOut className="w-3.5 h-3.5" />
                       <span>Выйти</span>
                     </button>
                   </div>
 
+                  {/* Level, XP & Core Stats */}
+                  <div className="bg-white/85 rounded-2xl p-3.5 border border-[#7548E8]/15 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-display font-black text-[#2E1065]">
+                        Уровень {playerLevel}
+                      </span>
+                      <span className="font-mono font-bold text-[#7548E8] tabular-nums">
+                        {playerXpInLevel} / 250 XP
+                      </span>
+                    </div>
+                    <div className="w-full h-2.5 bg-[#F5E8D0] rounded-full overflow-hidden border border-[#7548E8]/20">
+                      <div
+                        className="h-full bg-[#B7F542] rounded-full transition-all"
+                        style={{ width: `${Math.max(4, playerXpPct)}%` }}
+                      />
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 pt-1">
+                      <div className="rounded-xl bg-[#FAF3E6] px-2.5 py-2 text-center">
+                        <div className="font-mono font-black text-sm text-[#2E1065] tabular-nums">
+                          {profile.points.toLocaleString('ru-RU')}
+                        </div>
+                        <div className="text-[10px] font-bold text-slate-600">Очки</div>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF3E6] px-2.5 py-2 text-center">
+                        <div className="font-mono font-black text-sm text-[#2E1065] tabular-nums">
+                          {playerStats.blocksPlaced}
+                        </div>
+                        <div className="text-[10px] font-bold text-slate-600">Блоков</div>
+                      </div>
+                      <div className="rounded-xl bg-[#FAF3E6] px-2.5 py-2 text-center">
+                        <div className="font-mono font-black text-sm text-[#2E1065] tabular-nums">
+                          {playerStats.unlockedIds.length}/{PLAYER_ACHIEVEMENTS.length}
+                        </div>
+                        <div className="text-[10px] font-bold text-slate-600">Достижения</div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Email Verification Panel */}
                   {!profile.emailVerified && (
                     <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3 space-y-2">
                       <p className="text-xs font-bold text-amber-900">
-                        Подтвердите ваш Email, перейдя по ссылке из письма (проверьте папку «Спам»).
+                        Подтвердите ваш Email, перейдя по ссылке из письма (проверьте «Входящие» и «Спам»).
                       </p>
                       {verificationNotice && (
                         <p className="text-[11px] font-extrabold text-[#7548E8]">{verificationNotice}</p>
@@ -1301,28 +1710,18 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                       <div className="flex flex-wrap gap-2">
                         <button
                           type="button"
-                          disabled={authBusy}
-                          onClick={async () => {
-                            try {
-                              await onResendVerification();
-                              setVerificationNotice('Письмо отправлено повторно!');
-                            } catch {
-                              setVerificationNotice('Не удалось отправить сейчас — попробуйте чуть позже.');
-                            }
-                          }}
-                          className="px-3 py-1.5 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-xs cursor-pointer"
+                          disabled={authBusy || resendCooldownSec > 0}
+                          onClick={() => void handleResendVerificationClick()}
+                          className="px-3 py-1.5 rounded-xl bg-[#7548E8] text-white font-display font-extrabold text-xs disabled:opacity-55 cursor-pointer"
                         >
-                          Отправить письмо повторно
+                          {resendCooldownSec > 0
+                            ? `Повтор через ${resendCooldownSec} с`
+                            : 'Отправить письмо повторно'}
                         </button>
                         <button
                           type="button"
                           disabled={authBusy}
-                          onClick={async () => {
-                            const ok = await onRefreshVerification();
-                            setVerificationNotice(
-                              ok ? 'Email успешно подтверждён!' : 'Пока не подтверждён — проверьте почту.',
-                            );
-                          }}
+                          onClick={() => void handleRefreshVerificationClick()}
                           className="px-3 py-1.5 rounded-xl bg-white border border-amber-400 text-[#2E1065] font-display font-extrabold text-xs inline-flex items-center gap-1 cursor-pointer"
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
@@ -1332,85 +1731,254 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                     </div>
                   )}
 
-                  <div className="grid grid-cols-3 gap-2">
-                    <div className="col-span-2">
-                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                        Имя игрока
-                      </label>
-                      <input
-                        type="text"
-                        value={editName}
-                        maxLength={24}
-                        onChange={(e) => setEditName(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
-                      />
+                  {/* Player Achievements */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-extrabold text-[#2E1065]">
+                        Достижения игрока
+                      </span>
+                      <span className="text-[11px] font-mono font-bold text-[#7548E8] tabular-nums">
+                        {playerStats.unlockedIds.length} из {PLAYER_ACHIEVEMENTS.length}
+                      </span>
                     </div>
-                    <div>
-                      <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
-                        Возраст
-                      </label>
-                      <input
-                        type="number"
-                        inputMode="numeric"
-                        min={6}
-                        max={120}
-                        value={editAge}
-                        onChange={(e) => setEditAge(e.target.value)}
-                        className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
-                      Аватар
-                    </span>
-                    <div className="grid grid-cols-6 gap-2">
-                      {AVATARS.map((av) => (
-                        <button
-                          key={av.id}
-                          onClick={() => onUpdateProfile({ avatarId: av.id })}
-                          className={`p-1.5 rounded-xl border-2 flex items-center justify-center cursor-pointer ${
-                            profile.avatarId === av.id ? 'bg-white border-[#7548E8]' : 'bg-white/60 border-transparent'
-                          }`}
-                        >
-                          <PlayerAvatar avatarId={av.id} color={profile.color} size={32} />
-                        </button>
-                      ))}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[168px] overflow-y-auto thin-scroll pr-0.5">
+                      {PLAYER_ACHIEVEMENTS.map((ach) => {
+                        const unlocked = playerStats.unlockedIds.includes(ach.id);
+                        return (
+                          <div
+                            key={ach.id}
+                            className={`rounded-xl px-2.5 py-2 border flex items-center gap-2 ${
+                              unlocked
+                                ? 'bg-white border-emerald-300 shadow-[0_1px_0_rgba(16,185,129,0.2)]'
+                                : 'bg-white/45 border-[#7548E8]/10 opacity-65'
+                            }`}
+                          >
+                            <div
+                              className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                                unlocked ? 'bg-[#B7F542]/65' : 'bg-slate-200/70'
+                              }`}
+                            >
+                              {renderAchievementIcon(ach.icon, unlocked)}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="font-display font-extrabold text-[11px] text-[#2E1065] leading-tight truncate">
+                                {ach.title}
+                              </div>
+                              <div className="text-[10px] text-slate-600 leading-tight truncate">
+                                {ach.description}
+                              </div>
+                            </div>
+                            {unlocked && (
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                            )}
+                          </div>
+                        );
+                      })}
                     </div>
                   </div>
 
-                  <div>
-                    <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
-                      Фирменный цвет блоков
-                    </span>
-                    <div className="flex items-center gap-2.5 flex-wrap">
-                      {PLAYER_COLORS.map((clr) => (
-                        <button
-                          key={clr}
-                          onClick={() => onUpdateProfile({ color: clr })}
-                          className={`w-8 h-8 rounded-full cursor-pointer ${
-                            profile.color === clr ? 'ring-3 ring-[#7548E8] ring-offset-2' : ''
+                  {/* Edit Nickname, Age, Avatar & Color */}
+                  <div className="pt-2 border-t border-[#7548E8]/15 space-y-3">
+                    {profileError && (
+                      <div className="p-2.5 rounded-xl bg-rose-100 border border-rose-300 text-xs font-bold text-rose-800">
+                        {profileError}
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <div className="col-span-2">
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Уникальный никнейм
+                        </label>
+                        <input
+                          type="text"
+                          value={editName}
+                          minLength={2}
+                          maxLength={24}
+                          onChange={(e) => {
+                            setProfileError('');
+                            setEditName(e.target.value);
+                          }}
+                          className={`w-full px-3 py-2 rounded-xl bg-white border font-bold text-base sm:text-sm ${
+                            editNickStatus.state === 'taken'
+                              ? 'border-rose-400'
+                              : editNickStatus.state === 'available'
+                                ? 'border-emerald-400'
+                                : 'border-[#7548E8]/25'
                           }`}
-                          style={{ backgroundColor: clr }}
                         />
-                      ))}
+                      </div>
+                      <div>
+                        <label className="block text-xs font-extrabold text-[#2E1065] mb-1">
+                          Возраст
+                        </label>
+                        <input
+                          type="number"
+                          inputMode="numeric"
+                          min={6}
+                          max={120}
+                          value={editAge}
+                          onChange={(e) => {
+                            setProfileError('');
+                            setEditAge(e.target.value);
+                          }}
+                          className="w-full px-3 py-2 rounded-xl bg-white border border-[#7548E8]/25 font-bold text-base sm:text-sm"
+                        />
+                      </div>
                     </div>
+
+                    {editNickStatus.state !== 'idle' && (
+                      <div
+                        className={`text-[11px] font-bold flex items-center gap-1 -mt-1.5 ${
+                          editNickStatus.state === 'available'
+                            ? 'text-emerald-700'
+                            : editNickStatus.state === 'taken'
+                              ? 'text-rose-700'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {editNickStatus.state === 'checking' && <span>Проверяем никнейм...</span>}
+                        {editNickStatus.state === 'available' && (
+                          <>
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>Никнейм свободен</span>
+                          </>
+                        )}
+                        {editNickStatus.state === 'taken' && (
+                          <>
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span>{editNickStatus.reason}</span>
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    <div>
+                      <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
+                        Аватар
+                      </span>
+                      <div className="grid grid-cols-6 gap-2">
+                        {AVATARS.map((av) => (
+                          <button
+                            type="button"
+                            key={av.id}
+                            disabled={profileSaving}
+                            onClick={async () => {
+                              setProfileError('');
+                              try {
+                                await onUpdateProfile({ avatarId: av.id });
+                                showToast('Аватар сохранён!');
+                              } catch (err) {
+                                setProfileError(
+                                  err instanceof Error ? err.message : 'Не удалось обновить аватар.',
+                                );
+                              }
+                            }}
+                            className={`p-1.5 rounded-xl border-2 flex items-center justify-center cursor-pointer ${
+                              profile.avatarId === av.id ? 'bg-white border-[#7548E8]' : 'bg-white/60 border-transparent'
+                            }`}
+                          >
+                            <PlayerAvatar avatarId={av.id} color={profile.color} size={32} />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <span className="block text-xs font-extrabold text-[#2E1065] mb-1.5">
+                        Фирменный цвет блоков
+                      </span>
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        {PLAYER_COLORS.map((clr) => (
+                          <button
+                            type="button"
+                            key={clr}
+                            disabled={profileSaving}
+                            onClick={async () => {
+                              setProfileError('');
+                              try {
+                                await onUpdateProfile({ color: clr });
+                                showToast('Цвет обновлён!');
+                              } catch (err) {
+                                setProfileError(
+                                  err instanceof Error ? err.message : 'Не удалось обновить цвет.',
+                                );
+                              }
+                            }}
+                            className={`w-8 h-8 rounded-full cursor-pointer ${
+                              profile.color === clr ? 'ring-3 ring-[#7548E8] ring-offset-2' : ''
+                            }`}
+                            style={{ backgroundColor: clr }}
+                          />
+                        ))}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={
+                        profileSaving ||
+                        editNickStatus.state === 'taken' ||
+                        editNickStatus.state === 'checking'
+                      }
+                      onClick={async () => {
+                        setProfileError('');
+                        setProfileSaving(true);
+                        try {
+                          await onUpdateProfile({ name: editName, age: Number(editAge) });
+                          showToast('Профиль обновлён!');
+                          setModal(null);
+                        } catch (err) {
+                          setProfileError(
+                            err instanceof Error && err.message
+                              ? err.message
+                              : 'Не удалось сохранить изменения профиля.',
+                          );
+                        } finally {
+                          setProfileSaving(false);
+                        }
+                      }}
+                      className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer disabled:opacity-55"
+                    >
+                      {profileSaving ? 'Сохранение...' : 'Сохранить изменения'}
+                    </button>
                   </div>
 
-                  <button
-                    onClick={async () => {
-                      await onUpdateProfile({ name: editName, age: Number(editAge) });
-                      showToast('Профиль обновлён!');
-                      setModal(null);
-                    }}
-                    className="w-full py-3 rounded-2xl bg-[#B7F542] text-[#7548E8] font-display font-black text-sm shadow-[0_4px_0_#7EB81B] cursor-pointer"
-                  >
-                    Сохранить изменения
-                  </button>
+                  {/* Password reset link for Email/Password accounts */}
+                  {isPasswordAccount && profile.email && (
+                    <div className="pt-2 border-t border-[#7548E8]/15 space-y-2">
+                      {profileResetMsg && (
+                        <div className="p-2.5 rounded-xl bg-emerald-100 border border-emerald-300 text-[11px] font-bold text-emerald-800">
+                          {profileResetMsg}
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        disabled={authBusy}
+                        onClick={async () => {
+                          setProfileError('');
+                          setProfileResetMsg('');
+                          try {
+                            await onSendPasswordReset(profile.email);
+                            setProfileResetMsg(
+                              `Письмо для смены пароля отправлено на ${profile.email}. Проверьте «Входящие» и «Спам».`,
+                            );
+                          } catch (err) {
+                            setProfileError(
+                              err instanceof Error ? err.message : 'Не удалось отправить письмо для сброса пароля.',
+                            );
+                          }
+                        }}
+                        className="w-full py-2.5 rounded-xl bg-white/85 hover:bg-white border border-[#7548E8]/20 text-[#2E1065] font-display font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                      >
+                        <KeyRound className="w-3.5 h-3.5 text-[#7548E8]" />
+                        <span>Восстановить / сменить пароль по Email</span>
+                      </button>
+                    </div>
+                  )}
 
                   {/* Self-Service Account & Personal Data Deletion */}
-                  <div className="pt-3 border-t border-[#7548E8]/20">
+                  <div className="pt-2 border-t border-[#7548E8]/20">
                     {!deleteStepOpen ? (
                       <button
                         type="button"
@@ -1418,6 +1986,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           setDeleteStepOpen(true);
                           setDeleteConfirmPhrase('');
                           setDeletePassword('');
+                          setShowDeletePass(false);
                           setDeleteError('');
                         }}
                         className="w-full py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-[#D95B4D] font-display font-extrabold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
@@ -1441,7 +2010,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                           </button>
                         </div>
                         <p className="text-[11px] text-rose-950 leading-relaxed">
-                          Будут удалены ваш профиль, учётная запись авторизации, заявки, приглашения, сообщения в чатах и личные данные.
+                          Будут безвозвратно удалены ваш профиль, учётная запись, уникальный никнейм, заявки, входящие и исходящие приглашения, сообщения в чатах и персональные данные.
                         </p>
 
                         <div>
@@ -1462,14 +2031,24 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
                             <label className="block text-[11px] font-extrabold text-rose-950 mb-1">
                               Текущий пароль для повторной проверки:
                             </label>
-                            <input
-                              type="password"
-                              autoComplete="current-password"
-                              value={deletePassword}
-                              onChange={(e) => setDeletePassword(e.target.value)}
-                              placeholder="Введите пароль"
-                              className="w-full px-3 py-2 rounded-xl bg-white border border-rose-300 font-bold text-base sm:text-xs"
-                            />
+                            <div className="relative">
+                              <input
+                                type={showDeletePass ? 'text' : 'password'}
+                                autoComplete="current-password"
+                                value={deletePassword}
+                                onChange={(e) => setDeletePassword(e.target.value)}
+                                placeholder="Введите пароль"
+                                className="w-full pl-3 pr-9 py-2 rounded-xl bg-white border border-rose-300 font-bold text-base sm:text-xs"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowDeletePass((v) => !v)}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-rose-700 cursor-pointer"
+                                aria-label="Показать пароль"
+                              >
+                                {showDeletePass ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
                           </div>
                         )}
 

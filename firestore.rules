@@ -20,6 +20,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidNickKey(key) {
+      return key is string && key.size() >= 6 && key.size() <= 122 && key.matches('^n_[0-9a-f]{4,120}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -51,9 +55,10 @@ service cloud.firestore {
 
     function isValidUserPrivate(data) {
       return data.keys().hasAll(['uid', 'displayName', 'email', 'age', 'avatarId', 'color', 'points', 'role', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'nicknameKey', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'achievements', 'role', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 24
+        && (!('nicknameKey' in data) || isValidNickKey(data.nicknameKey))
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
         && data.age is number && data.age >= 6 && data.age <= 120
         && isValidId(data.avatarId) && data.avatarId.size() <= 24
@@ -61,19 +66,29 @@ service cloud.firestore {
         && data.points is number && data.points >= 0 && data.points <= 1000000
         && (!('level' in data) || (data.level is number && data.level >= 1 && data.level <= 500))
         && (!('xp' in data) || (data.xp is number && data.xp >= 0 && data.xp <= 10000000))
+        && (!('achievements' in data) || (data.achievements is list && data.achievements.size() <= 30 && (data.achievements.size() == 0 || data.achievements[0] is string)))
         && data.role in ['player', 'admin']
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
+    function isValidUsernameClaim(data) {
+      return data.keys().hasAll(['key', 'uid', 'createdAt'])
+        && data.keys().hasOnly(['key', 'uid', 'createdAt'])
+        && isValidNickKey(data.key)
+        && isValidId(data.uid)
+        && data.createdAt is timestamp;
+    }
+
     function isValidPublicPlayer(data) {
       return data.keys().hasAll(['uid', 'displayName', 'avatarId', 'color', 'points', 'online', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'avatarId', 'color', 'points', 'teamId', 'online', 'lastSeenAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'avatarId', 'color', 'points', 'level', 'teamId', 'online', 'lastSeenAt', 'createdAt', 'updatedAt'])
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 2 && data.displayName.size() <= 24
         && isValidId(data.avatarId) && data.avatarId.size() <= 24
         && data.color is string && data.color.size() >= 4 && data.color.size() <= 16
         && data.points is number && data.points >= 0 && data.points <= 1000000
+        && (!('level' in data) || (data.level is number && data.level >= 1 && data.level <= 500))
         && (!('teamId' in data) || data.teamId == null || (data.teamId is string && data.teamId.size() <= 64))
         && data.online is bool
         && (!('lastSeenAt' in data) || data.lastSeenAt is timestamp)
@@ -301,8 +316,21 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().points <= existing().points + 500
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'nicknameKey', 'email', 'age', 'avatarId', 'color', 'points', 'level', 'xp', 'achievements', 'updatedAt']);
       allow delete: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
+    }
+
+    // 1b. Atomic Unique Nickname Registry (single-doc get for availability checks, zero PII, no listing)
+    match /usernames/{nickKey} {
+      allow get: if isValidNickKey(nickKey);
+      allow list: if false;
+      allow create: if isSignedIn() && isValidNickKey(nickKey)
+        && isValidUsernameClaim(incoming())
+        && incoming().key == nickKey
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidNickKey(nickKey) && existing().uid == request.auth.uid;
     }
 
     // 2. Public Player Card (No PII)
@@ -321,7 +349,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (request.auth.uid == userId
-            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarId', 'color', 'points', 'teamId', 'online', 'lastSeenAt', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarId', 'color', 'points', 'level', 'teamId', 'online', 'lastSeenAt', 'updatedAt']))
           || (existing().teamId is string && existing().teamId.size() >= 1 && isValidId(existing().teamId)
             && isTeamCreator(existing().teamId)
             && incoming().teamId == null

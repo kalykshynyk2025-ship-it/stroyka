@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CityMap3D } from './components/CityMap3D.tsx';
 import { HomeScreen } from './components/HomeScreen.tsx';
 import { SlingshotArena3D } from './components/SlingshotArena3D.tsx';
@@ -89,6 +89,14 @@ export default function App() {
   });
 
   const profile = citySync.profile;
+
+  useEffect(() => {
+    if (citySync.authReady && !citySync.authUser) {
+      setActiveArenaTeamId(null);
+      setScreen('menu');
+      setAppError('');
+    }
+  }, [citySync.authReady, citySync.authUser]);
 
   const myTeam = useMemo(() => {
     if (!profile) return null;
@@ -363,6 +371,7 @@ export default function App() {
         city={citySync.city}
         myTeam={myTeam}
         incomingInvites={citySync.incomingInvites}
+        onCheckNickname={citySync.checkNicknameAvailability}
         onRegisterEmail={citySync.registerWithEmail}
         onLoginEmail={citySync.loginWithEmail}
         onSendPasswordReset={citySync.sendPasswordReset}

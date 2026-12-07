@@ -5,10 +5,14 @@ import type {
   MaterialPhysicsDef,
   MaterialStockKey,
   PlacedBlock3D,
+  PlayerAchievementDef,
+  PlayerAchievementId,
+  PlayerProfile,
   PlotSide,
   ShapeId,
   ShopCategoryId,
   SlingshotSlot,
+  TeamData,
 } from './types.ts';
 
 export const PLAYER_COLORS = [
@@ -555,3 +559,192 @@ export function evaluateHouseMilestones(blocks: PlacedBlock3D[], completedHouse:
     },
   ];
 }
+
+export const PLAYER_ACHIEVEMENTS: PlayerAchievementDef[] = [
+  {
+    id: 'first_steps',
+    title: 'Новобранец',
+    description: 'Создан профиль строителя',
+    icon: 'star',
+  },
+  {
+    id: 'verified_email',
+    title: 'Почта подтверждена',
+    description: 'Подтверждён адрес Email',
+    icon: 'mail',
+  },
+  {
+    id: 'team_player',
+    title: 'Командный дух',
+    description: 'Вступление в команду',
+    icon: 'users',
+  },
+  {
+    id: 'team_captain',
+    title: 'Капитан бригады',
+    description: 'Роль капитана или создателя',
+    icon: 'crown',
+  },
+  {
+    id: 'first_block',
+    title: 'Первый кирпич',
+    description: 'Установлен 1-й блок на участке',
+    icon: 'box',
+  },
+  {
+    id: 'master_builder',
+    title: 'Мастер стройки',
+    description: 'Установлено 10+ блоков',
+    icon: 'layers',
+  },
+  {
+    id: 'sharpshooter',
+    title: 'Меткий бросок',
+    description: 'Точное попадание в чертёж',
+    icon: 'target',
+  },
+  {
+    id: 'house_owner',
+    title: 'Свой дом',
+    description: 'Завершён дом в команде',
+    icon: 'home',
+  },
+  {
+    id: 'rich_architect',
+    title: 'Капитал мастера',
+    description: 'Накоплено 250+ личных баллов',
+    icon: 'coins',
+  },
+  {
+    id: 'rising_level',
+    title: 'Рост мастерства',
+    description: 'Достигнут 2-й уровень',
+    icon: 'award',
+  },
+];
+
+const RESERVED_NICKNAMES = new Set(['удаленный игрок', 'удалённый игрок', 'admin', 'system']);
+
+export function normalizeNickname(input: unknown): string {
+  if (typeof input !== 'string') return '';
+  return input
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 24);
+}
+
+export function toNicknameKey(input: string): string {
+  const normalized = normalizeNickname(input)
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/ё/g, 'е');
+  if (!normalized) return '';
+  const bytes = new TextEncoder().encode(normalized);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return `n_${hex}`;
+}
+
+export function validateNickname(
+  input: unknown,
+): { ok: true; value: string; key: string } | { ok: false; error: string } {
+  const value = normalizeNickname(input);
+  if (value.length < 2) {
+    return { ok: false, error: 'Никнейм должен содержать минимум 2 символа.' };
+  }
+  if (value.length > 24) {
+    return { ok: false, error: 'Никнейм не должен превышать 24 символа.' };
+  }
+  if (!/^[\p{L}\p{N}_\-.' ]+$/u.test(value)) {
+    return {
+      ok: false,
+      error: 'Никнейм может содержать только буквы, цифры, пробелы и символы _ - .',
+    };
+  }
+  const lowered = value.normalize('NFC').toLowerCase();
+  if (RESERVED_NICKNAMES.has(lowered) || RESERVED_NICKNAMES.has(lowered.replace(/ё/g, 'е'))) {
+    return { ok: false, error: 'Этот никнейм зарезервирован системой.' };
+  }
+  const key = toNicknameKey(value);
+  if (!/^n_[0-9a-f]{4,120}$/.test(key)) {
+    return { ok: false, error: 'Никнейм содержит неподдерживаемые символы или слишком длинный.' };
+  }
+  return { ok: true, value, key };
+}
+
+/** Validates any standard email address across all domains (not restricted to Gmail). */
+export function isValidEmailAddress(input: unknown): boolean {
+  if (typeof input !== 'string') return false;
+  const email = input.trim();
+  if (email.length < 5 || email.length > 120) return false;
+  if (email.includes('..')) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+}
+
+export function computePlayerStatsAndAchievements(
+  profile: PlayerProfile,
+  teams: TeamData[],
+): {
+  blocksPlaced: number;
+  blocksLaunched: number;
+  accuracyHits: number;
+  completedHouses: number;
+  unlockedIds: PlayerAchievementId[];
+} {
+  let blocksPlaced = 0;
+  let blocksLaunched = 0;
+  let accuracyHits = 0;
+  let completedHouses = 0;
+  let inAnyTeam = false;
+  let isAnyCaptain = false;
+
+  for (const t of teams) {
+    const member = t.members.find((m) => m.id === profile.id);
+    if (member) {
+      inAnyTeam = true;
+      blocksPlaced += Math.max(0, member.blocksOnPlot);
+      blocksLaunched += Math.max(0, member.blocksLaunched);
+      accuracyHits += Math.max(0, member.accuracyHits);
+      if (member.role === 'captain' || t.captainId === profile.id || t.creatorUid === profile.id) {
+        isAnyCaptain = true;
+      }
+      if (t.completedHouse) {
+        completedHouses += 1;
+      }
+    } else if (t.creatorUid === profile.id) {
+      isAnyCaptain = true;
+      if (t.completedHouse) completedHouses += 1;
+    }
+    const ownedOnPlot = t.blocks.filter((b) => b.ownerId === profile.id && b.onPlot).length;
+    if (ownedOnPlot > blocksPlaced) {
+      blocksPlaced = ownedOnPlot;
+    }
+  }
+
+  const unlocked = new Set<PlayerAchievementId>(
+    Array.isArray(profile.achievements) ? profile.achievements : [],
+  );
+  unlocked.add('first_steps');
+  if (profile.emailVerified) unlocked.add('verified_email');
+  if (inAnyTeam) unlocked.add('team_player');
+  if (isAnyCaptain) unlocked.add('team_captain');
+  if (blocksPlaced >= 1) unlocked.add('first_block');
+  if (blocksPlaced >= 10) unlocked.add('master_builder');
+  if (accuracyHits >= 1) unlocked.add('sharpshooter');
+  if (completedHouses >= 1) unlocked.add('house_owner');
+  if (profile.points >= 250) unlocked.add('rich_architect');
+  if ((profile.level ?? 1) >= 2) unlocked.add('rising_level');
+
+  const ordered = PLAYER_ACHIEVEMENTS.map((a) => a.id).filter((id) => unlocked.has(id));
+  return {
+    blocksPlaced,
+    blocksLaunched,
+    accuracyHits,
+    completedHouses,
+    unlockedIds: ordered,
+  };
+}
+
