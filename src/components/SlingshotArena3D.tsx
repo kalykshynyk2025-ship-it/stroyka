@@ -93,9 +93,11 @@ interface SlingshotArena3DProps {
   player: PlayerProfile;
   isSpectating: boolean;
   connectionState?: ConnectionState;
+  isReconnecting?: boolean;
+  onReconnect?: () => Promise<boolean>;
   teamChat: ChatMessage[];
   cityChat: ChatMessage[];
-  onLaunchBlock: (block: PlacedBlock3D) => void;
+  onLaunchBlock: (block: PlacedBlock3D) => Promise<{ ok: boolean; reason?: string }> | void;
   onSyncBlocks: (teamId: string, blocks: PlacedBlock3D[]) => Promise<string[]> | void;
   onReclaimFallen: (teamId: string, blockId: string) => void;
   onPublishPresence?: (
@@ -454,6 +456,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   player,
   isSpectating,
   connectionState = 'connected',
+  isReconnecting = false,
+  onReconnect,
   teamChat,
   cityChat,
   onLaunchBlock,
@@ -527,7 +531,33 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const [blueprintVisible, setBlueprintVisible] = useState<boolean>(true);
   const [toast, setToast] = useState('');
   const [webglFailed, setWebglFailed] = useState(false);
+  const [sceneReadyTick, setSceneReadyTick] = useState(0);
+  const [manualReconnecting, setManualReconnecting] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+
+  const onlineMembersCount = useMemo(() => {
+    const pMap = new Map((team.presence ?? []).map((pr) => [pr.uid, pr.status]));
+    return team.members.filter((m) => {
+      if (m.id === player.id) return connectionState === 'connected';
+      const st = pMap.get(m.id);
+      return st ? st !== 'offline' : Boolean(m.online);
+    }).length;
+  }, [team.members, team.presence, player.id, connectionState]);
+
+  const handleManualReconnect = async () => {
+    if (!onReconnect || manualReconnecting) return;
+    setManualReconnecting(true);
+    try {
+      const ok = await onReconnect();
+      showToast(
+        ok
+          ? 'Соединение восстановлено — получено актуальное состояние площадки!'
+          : 'Сервер пока недоступен. Повторим попытку автоматически.',
+      );
+    } finally {
+      setManualReconnecting(false);
+    }
+  };
 
   const [pendingDynamiteConfirm, setPendingDynamiteConfirm] = useState<PendingDynamiteConfirm | null>(null);
   const [localLockBusy, setLocalLockBusy] = useState<boolean>(false);
@@ -638,16 +668,23 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const cannonMatMapRef = useRef<Record<MaterialId, CANNON.Material> | null>(null);
   const highlightTargetIdRef = useRef<string | null>(null);
 
+  const remoteBandMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const remoteAimDotGeoRef = useRef<THREE.SphereGeometry | null>(null);
+  const prevConnectionStateRef = useRef<ConnectionState>(connectionState);
+
   const remoteAvatarsRef = useRef<
     Map<
       string,
       {
         group: THREE.Group;
+        avatarKey: string;
         sprite: THREE.Sprite;
         spriteTex: THREE.CanvasTexture;
         spriteMat: THREE.SpriteMaterial;
         bandL: THREE.Mesh;
         bandR: THREE.Mesh;
+        aimDots: THREE.Mesh[];
+        aimDotMat: THREE.MeshBasicMaterial;
         heldMesh: THREE.Group | null;
         heldKey: string;
         badgeKey: string;
@@ -911,8 +948,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     const basis = cfg.myBasis;
     const off = localMoveOffsetRef.current;
-    const worldX = basis.base.x + basis.right.x * off.right + basis.fwd.x * off.fwd;
-    const worldZ = basis.base.z + basis.right.z * off.right + basis.fwd.z * off.fwd;
+    // Stand 1.05m behind the wooden slingshot fork so 3D avatars visibly pull the bands without clipping
+    const fwdDist = -1.05 + off.fwd;
+    const worldX = basis.base.x + basis.right.x * off.right + basis.fwd.x * fwdDist;
+    const worldZ = basis.base.z + basis.right.z * off.right + basis.fwd.z * fwdDist;
     const aim = aimStateRef.current;
     const steerDeg = aim.active
       ? Math.round((Math.atan2(aim.launchVel.x, aim.launchVel.z) - Math.atan2(basis.fwd.x, basis.fwd.z)) * (180 / Math.PI))
@@ -1000,6 +1039,44 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     emitPresenceSnapshot(label, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTool, selectedMaterial, isSpectating]);
+
+  // Recover seamlessly when connection returns: re-publish live presence & flush pending local block syncs
+  useEffect(() => {
+    const prev = prevConnectionStateRef.current;
+    prevConnectionStateRef.current = connectionState;
+    if (prev !== 'connected' && connectionState === 'connected') {
+      if (!isSpectating) {
+        emitPresenceSnapshot('Переподключился', true, 'in_game');
+        const cfg = liveConfigRef.current;
+        if (cfg.onSyncBlocks && dirtySyncIdsRef.current.size > 0) {
+          const toSync: PlacedBlock3D[] = [];
+          for (const id of dirtySyncIdsRef.current) {
+            const ent = blockEntitiesRef.current.get(id);
+            if (ent && (ent.meta.ownerId === cfg.player.id || localModifiedIdsRef.current.has(id))) {
+              toSync.push({
+                ...ent.meta,
+                velocity: ent.meta.settled
+                  ? undefined
+                  : [ent.body.velocity.x, ent.body.velocity.y, ent.body.velocity.z],
+              });
+            }
+          }
+          if (toSync.length > 0) {
+            void Promise.resolve(cfg.onSyncBlocks(cfg.team.id, toSync)).then((confirmed) => {
+              if (Array.isArray(confirmed)) {
+                for (const cid of confirmed) {
+                  dirtySyncIdsRef.current.delete(cid);
+                  localModifiedIdsRef.current.delete(cid);
+                }
+              }
+            });
+          }
+        }
+      }
+      showToast('Соединение восстановлено — площадка синхронизирована!');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectionState, isSpectating]);
 
   // Play remote teammate dynamite animation from the ACTING teammate's slingshot origin
   useEffect(() => {
@@ -1208,7 +1285,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     return true;
   };
 
-  const spawnEntity = (block: PlacedBlock3D, isFreshLaunch = false) => {
+  const spawnEntity = (block: PlacedBlock3D, isFreshLaunch = false, allowRemoteFlight = false) => {
     const scene = sceneRef.current;
     const world = worldRef.current;
     const bank = bankRef.current;
@@ -1255,13 +1332,15 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       !isFreshLaunch &&
       (block.status === 'locked' || (block.settled && block.onPlot && block.status !== 'settling'));
 
-    const isRecentRemoteFlight =
+    // Live remote launches (allowRemoteFlight === true) replay exact parabolic flight in real time;
+    // initial snapshot hydration / re-entry (allowRemoteFlight === false) NEVER replays old launches!
+    const isLiveRemoteFlight =
+      allowRemoteFlight &&
       !isFreshLaunch &&
       !block.settled &&
-      block.status !== 'locked' &&
+      block.status === 'flying' &&
       Array.isArray(block.velocity) &&
-      block.velocity.length === 3 &&
-      Date.now() - block.createdAt < 4000;
+      block.velocity.length === 3;
 
     const entityRecord = {
       mesh,
@@ -1277,17 +1356,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     };
     blockEntitiesRef.current.set(block.id, entityRecord);
 
-    if (isRecentRemoteFlight && block.velocity) {
+    if (isLiveRemoteFlight && block.velocity) {
       body.velocity.set(block.velocity[0], block.velocity[1], block.velocity[2]);
       body.wakeUp();
     } else if (isLockedFromServer) {
       lockEntityStatic(entityRecord);
-    } else if (block.settled) {
+    } else if (block.settled || !allowRemoteFlight) {
+      // On re-entry / late join, keep any unsettled snapshot block steady at its latest server coords
+      // until the owner's next authoritative checkpoint arrives (zero phantom flight replay)
       body.velocity.set(0, 0, 0);
       body.angularVelocity.set(0, 0, 0);
       body.linearDamping = 0.78;
       body.angularDamping = 0.92;
-      body.sleep();
+      if (block.settled || block.onPlot) {
+        body.sleep();
+      }
     }
 
     if (block.isFoundation && block.onPlot) {
@@ -1478,7 +1561,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     registerRemoteHandlers({
       onRemoteLaunch: (tId, block) => {
         if (tId !== liveConfigRef.current.team.id) return;
-        spawnEntity(block, false);
+        spawnEntity(block, false, true);
         soundEngine.playLaunch(0.65);
       },
       onRemoteSync: (tId, blocks) => {
@@ -1501,7 +1584,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         for (const b of blocks) {
           const ent = blockEntitiesRef.current.get(b.id);
           if (!ent) {
-            spawnEntity(b, false);
+            // New settled/late blocks spawn cleanly at authoritative coordinates without replaying old launches
+            spawnEntity(b, false, false);
           } else {
             // Never snap-override an actively flying fresh local launch unless server already settled it
             const isFreshLocalFlying =
@@ -1659,7 +1743,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
       bpGroup.add(slotObj);
     }
-  }, [activeBlueprint, blueprintProgress, blueprintVisible]);
+  }, [activeBlueprint, blueprintProgress, blueprintVisible, sceneReadyTick]);
 
   // Rebuild all team slingshot stations
   useEffect(() => {
@@ -1725,9 +1809,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
       group.add(station);
     }
-  }, [team.slingshotSlots, team.members, mySlingshotSlot.id, player.color]);
+  }, [team.slingshotSlots, team.members, mySlingshotSlot.id, player.color, sceneReadyTick]);
 
-  // Reconcile 3D Live Teammate Avatars + Slingshot Bands + Held Elements from server presence
+  // Reconcile 3D Live Teammate Avatars + Slingshot Bands + Aim Arcs + Held Elements from server presence
   useEffect(() => {
     const avatarRoot = remoteAvatarsGroupRef.current;
     const bank = bankRef.current;
@@ -1736,12 +1820,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const remoteMembers = team.members.filter((m) => m.id !== player.id);
     const activeIds = new Set(remoteMembers.map((m) => m.id));
 
-    // Remove departed teammates
+    // Remove departed teammates cleanly
     for (const [uid, entry] of Array.from(remoteAvatarsRef.current.entries())) {
       if (!activeIds.has(uid)) {
         avatarRoot.remove(entry.group);
         avatarRoot.remove(entry.bandL);
         avatarRoot.remove(entry.bandR);
+        for (const d of entry.aimDots) avatarRoot.remove(d);
+        entry.aimDotMat.dispose();
         if (entry.heldMesh) avatarRoot.remove(entry.heldMesh);
         entry.spriteTex.dispose();
         entry.spriteMat.dispose();
@@ -1750,7 +1836,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
 
     const presenceMap = new Map((team.presence ?? []).map((pr) => [pr.uid, pr]));
-    const bandMat = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.35 });
+    if (!remoteBandMatRef.current) {
+      remoteBandMatRef.current = new THREE.MeshStandardMaterial({ color: '#FFB83D', roughness: 0.35 });
+    }
+    if (!remoteAimDotGeoRef.current) {
+      remoteAimDotGeoRef.current = new THREE.SphereGeometry(0.055, 8, 8);
+    }
+    const bandMat = remoteBandMatRef.current;
+    const aimDotGeo = remoteAimDotGeoRef.current;
 
     for (const m of remoteMembers) {
       const pr = presenceMap.get(m.id);
@@ -1768,6 +1861,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       const heldShape = pr?.heldShapeId ?? 'brick_block';
       const heldMat = (pr?.heldMaterialId ?? 'brick') as MaterialId;
       const heldKey = `${heldShape}:${heldMat}:${m.color}`;
+      const avatarKey = `${m.avatarId}:${m.color}`;
       const badgeKey = `${m.name}:${m.role}:${status}:${m.color}:${pr?.lastAction ?? ''}`;
 
       let entry = remoteAvatarsRef.current.get(m.id);
@@ -1782,15 +1876,31 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         const bandL = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1, 8), bandMat);
         const bandR = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 1, 8), bandMat);
 
+        const aimDotMat = new THREE.MeshBasicMaterial({
+          color: m.color,
+          transparent: true,
+          opacity: 0.78,
+        });
+        const aimDots: THREE.Mesh[] = [];
+        for (let i = 0; i < 6; i += 1) {
+          const dm = new THREE.Mesh(aimDotGeo, aimDotMat);
+          dm.visible = false;
+          avatarRoot.add(dm);
+          aimDots.push(dm);
+        }
+
         avatarRoot.add(group, bandL, bandR);
 
         entry = {
           group,
+          avatarKey,
           sprite: ov.sprite,
           spriteTex: ov.texture,
           spriteMat: ov.material,
           bandL,
           bandR,
+          aimDots,
+          aimDotMat,
           heldMesh: null,
           heldKey: '',
           badgeKey,
@@ -1813,6 +1923,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         entry.aimYawDeg = pr?.aimYawDeg ?? 0;
         entry.aimPitchDeg = pr?.aimPitchDeg ?? 0;
         entry.status = status;
+
+        // Rebuild 3D character mesh live when teammate updates their avatar or color
+        if (entry.avatarKey !== avatarKey) {
+          const prevPos = entry.group.position.clone();
+          const prevRotY = entry.group.rotation.y;
+          entry.group.remove(entry.sprite);
+          avatarRoot.remove(entry.group);
+          const rebuilt = buildAvatarCharacter3D(m.avatarId, m.color);
+          rebuilt.position.copy(prevPos);
+          rebuilt.rotation.y = prevRotY;
+          rebuilt.add(entry.sprite);
+          avatarRoot.add(rebuilt);
+          entry.group = rebuilt;
+          entry.avatarKey = avatarKey;
+          entry.aimDotMat.color.set(m.color);
+        }
 
         if (entry.badgeKey !== badgeKey) {
           entry.badgeKey = badgeKey;
@@ -1855,10 +1981,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       if (entry.heldMesh) {
         entry.heldMesh.visible = status !== 'offline';
       }
-      entry.bandL.visible = status !== 'offline';
-      entry.bandR.visible = status !== 'offline';
+      // Always show bands on occupied remote slingshots (relaxed when offline, live-stretched when online)
+      entry.bandL.visible = true;
+      entry.bandR.visible = true;
     }
-  }, [team.members, team.presence, team.slingshotSlots, player.id]);
+  }, [team.members, team.presence, team.slingshotSlots, player.id, sceneReadyTick]);
 
   // Main Three.js + Cannon-es Initialization
   useEffect(() => {
@@ -2281,8 +2408,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     foundationConstraintsRef.current.clear();
     setMagnetLinksCount(0);
     for (const b of team.blocks) {
-      spawnEntity(b, false);
+      spawnEntity(b, false, false);
     }
+    // Trigger slingshots, blueprint ghosts, and live teammate avatar effects now that 3D groups exist
+    setSceneReadyTick((t) => t + 1);
 
     if (!isSoftwareGl) renderer.compile(scene, camera);
 
@@ -2389,7 +2518,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         }
       }
 
-      // Smoothly animate remote teammate 3D avatars, aiming arms, rubber bands & held blocks
+      // Smoothly animate remote teammate 3D avatars, aiming arms, rubber bands, aim arc dots & held blocks
       for (const entry of remoteAvatarsRef.current.values()) {
         entry.group.position.lerp(entry.targetPos, Math.min(1, dt * 8));
         // Smooth yaw angle wrap
@@ -2401,13 +2530,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         const rSlot =
           cfg.team.slingshotSlots.find((s) => s.id === entry.slotId) ?? cfg.mySlingshotSlot;
         const rBasis = computeSlotBasis(rSlot);
-        const pullScale = entry.aiming ? Math.max(0.15, entry.pullRatio) : 0.04;
-        const steerRad = THREE.MathUtils.degToRad(-entry.aimYawDeg);
+        const isOnline = entry.status !== 'offline';
+        const isLiveAiming = isOnline && entry.aiming;
+        const pullScale = isLiveAiming ? Math.max(0.15, entry.pullRatio) : isOnline ? 0.04 : 0.01;
+        const steerRad = isOnline ? THREE.MathUtils.degToRad(-entry.aimYawDeg) : 0;
         _remotePullPos
           .copy(rBasis.anchor)
           .addScaledVector(rBasis.right, Math.sin(steerRad) * pullScale * 0.34)
           .addScaledVector(rBasis.fwd, -pullScale * 0.45)
-          .add(new THREE.Vector3(0, -pullScale * 0.22 + (entry.aiming ? 0 : Math.sin(elapsed * 2.4) * 0.03), 0));
+          .add(
+            new THREE.Vector3(
+              0,
+              -pullScale * 0.22 + (isOnline && !entry.aiming ? Math.sin(elapsed * 2.4) * 0.03 : 0),
+              0,
+            ),
+          );
 
         if (entry.bandL.visible) {
           updateBand(entry.bandL, rBasis.leftFork, _remotePullPos);
@@ -2417,9 +2554,38 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           entry.heldMesh.position.copy(_remotePullPos);
           entry.heldMesh.rotation.set(0, rBasis.yaw + steerRad, 0);
         }
+        // Render live aiming trajectory dots while teammate is pulling their slingshot
+        if (isLiveAiming) {
+          const aimPitchRad = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(entry.aimPitchDeg || 32, 8, 75));
+          const speedEst = 2.6 + Math.min(1, Math.max(0.15, entry.pullRatio)) * 4.8;
+          const horizSpd = Math.cos(aimPitchRad) * speedEst;
+          const dirX = rBasis.fwd.x * Math.cos(steerRad) + rBasis.right.x * Math.sin(steerRad);
+          const dirZ = rBasis.fwd.z * Math.cos(steerRad) + rBasis.right.z * Math.sin(steerRad);
+          const vx = dirX * horizSpd;
+          const vy = Math.sin(aimPitchRad) * speedEst;
+          const vz = dirZ * horizSpd;
+          for (let i = 0; i < entry.aimDots.length; i += 1) {
+            const dot = entry.aimDots[i];
+            const tSec = (i + 1) * 0.14;
+            const py = rBasis.launchOrigin.y + vy * tSec + 0.5 * GRAVITY_Y * tSec * tSec;
+            if (py < 0.3) {
+              dot.visible = false;
+            } else {
+              dot.visible = true;
+              dot.position.set(
+                rBasis.launchOrigin.x + vx * tSec,
+                py,
+                rBasis.launchOrigin.z + vz * tSec,
+              );
+              dot.scale.setScalar(1.0 - i * 0.1);
+            }
+          }
+        } else {
+          for (const dot of entry.aimDots) dot.visible = false;
+        }
         entry.group.traverse((child) => {
           if (child.userData.isLeftArm || child.userData.isRightArm) {
-            child.rotation.x = entry.aiming ? -1.15 - pullScale * 0.35 : -0.35;
+            child.rotation.x = isLiveAiming ? -1.15 - pullScale * 0.35 : -0.35;
           }
         });
       }
@@ -2749,7 +2915,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         ent.meta.settled = nowSettled;
         ent.meta.status = nowSettled && inPlot ? 'locked' : nowSettled ? 'settling' : 'flying';
 
-        if (!nowSettled || !wasSettled) {
+        const isOwnedOrModified =
+          ent.meta.ownerId === cfg.player.id || localModifiedIdsRef.current.has(id);
+        if (isOwnedOrModified && (!nowSettled || !wasSettled)) {
           dirtySyncIdsRef.current.add(id);
         }
         if (!inPlot && speed < 0.45 && by < 0.95) {
@@ -2796,10 +2964,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               dirtySyncIdsRef.current.delete(id);
               continue;
             }
+            const ownerOnline = cfg.team.members.some(
+              (m) => m.id === ent.meta.ownerId && m.online,
+            );
+            // Owner (or dynamite actor) is sole flight authority; only settle orphaned blocks if owner went offline (>8s)
             const isAuthoritative =
               ent.meta.ownerId === cfg.player.id ||
               localModifiedIdsRef.current.has(id) ||
-              (!ent.meta.settled && nowMs - ent.spawnedAtMs > 3000);
+              (!ownerOnline && !ent.meta.settled && nowMs - ent.spawnedAtMs > 8000);
             if (isAuthoritative) {
               toSync.push({
                 ...ent.meta,
@@ -3286,8 +3458,13 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       for (const entry of remoteAvatarsRef.current.values()) {
         entry.spriteTex.dispose();
         entry.spriteMat.dispose();
+        entry.aimDotMat.dispose();
       }
       remoteAvatarsRef.current.clear();
+      remoteBandMatRef.current?.dispose();
+      remoteBandMatRef.current = null;
+      remoteAimDotGeoRef.current?.dispose();
+      remoteAimDotGeoRef.current = null;
     };
   }, [team.id]);
 
@@ -3436,6 +3613,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const fireSlingshot = (launchVel: THREE.Vector3, powerPct: number) => {
     const cfg = liveConfigRef.current;
     if (cfg.isSpectating || !cfg.isMyTurn || cfg.isDynamiteLocked) return;
+    if (cfg.connectionState === 'offline') {
+      showToast('Нет соединения с сервером — дождитесь переподключения.');
+      return;
+    }
 
     if (cfg.isDynamiteSelected) {
       if (cfg.dynamiteMode === 'throw') {
@@ -3505,8 +3686,15 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
 
     soundEngine.playLaunch(powerPct / 100);
-    onLaunchBlock(newBlock);
     emitPresenceSnapshot(`Запустил: ${ELEMENT_MAP[cfg.activeShape]?.name ?? 'блок'}`, true);
+    void Promise.resolve(onLaunchBlock(newBlock)).then((res) => {
+      if (res && !res.ok) {
+        removeEntity(id);
+        dirtySyncIdsRef.current.delete(id);
+        localModifiedIdsRef.current.delete(id);
+        showToast(res.reason || 'Запуск отклонён сервером.');
+      }
+    });
   };
 
   // Multi-touch + Desktop Pointer Gestures (Pinch Zoom + 2-Finger Orbit + Right-Drag Orbit + Aim Pull + Precision Dynamite Tap)
@@ -3883,14 +4071,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             <span className="font-mono text-[11px] font-black text-[#7548E8] tabular-nums">
               {myMember ? myMember.score : player.points} б.
             </span>
-            <span
-              title="Статус онлайн-синхронизации"
-              className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold ${
+            <button
+              type="button"
+              onClick={() => {
+                if (connectionState !== 'connected') void handleManualReconnect();
+              }}
+              title={
                 connectionState === 'connected'
-                  ? 'bg-emerald-100 text-emerald-800'
+                  ? 'Синхронизировано с сервером в реальном времени'
+                  : 'Нажмите для принудительного переподключения'
+              }
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-extrabold transition-colors ${
+                connectionState === 'connected'
+                  ? 'bg-emerald-100 text-emerald-800 cursor-default'
                   : connectionState === 'connecting'
-                    ? 'bg-amber-100 text-amber-800'
-                    : 'bg-rose-100 text-rose-800'
+                    ? 'bg-amber-100 text-amber-800 hover:bg-amber-200 cursor-pointer'
+                    : 'bg-rose-100 text-rose-800 hover:bg-rose-200 cursor-pointer'
               }`}
             >
               <span
@@ -3902,12 +4098,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                       : 'bg-rose-500'
                 }`}
               />
-              {connectionState === 'connected'
-                ? 'Онлайн'
-                : connectionState === 'connecting'
-                  ? 'Подключается'
-                  : 'Офлайн'}
-            </span>
+              <span className="hidden sm:inline">
+                {connectionState === 'connected'
+                  ? 'В сети'
+                  : connectionState === 'connecting'
+                    ? 'Синхр...'
+                    : 'Нет сети'}
+              </span>
+            </button>
           </div>
 
           {!isSpectating && team.buildMode === 'turn_based' && (
@@ -4088,12 +4286,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
           <button
             onClick={() => setRosterModalOpen(true)}
-            title="Состав команды и роли"
-            className="flex min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] font-display font-extrabold text-xs items-center gap-1 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
+            title={`В сети: ${onlineMembersCount} из ${team.members.length} (мест: ${team.slingshotSlots.length})`}
+            className="flex min-h-[40px] h-10 px-2.5 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#7548E8] font-display font-extrabold text-xs items-center gap-1.5 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
           >
             {isCaptain && <Crown className="w-3.5 h-3.5 text-[#FFB83D] shrink-0" />}
             <Users className="w-4 h-4" />
-            <span>{team.members.length}/{team.slingshotSlots.length}</span>
+            <span className="tabular-nums">{team.members.length}/{team.slingshotSlots.length}</span>
+            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-black tabular-nums">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              {onlineMembersCount}
+            </span>
           </button>
 
           {!isSpectating && !team.completedHouse && (
@@ -4143,6 +4345,39 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           </button>
         </div>
       </header>
+
+      {/* RECONNECTION BANNER (Only visible when offline or reconnecting) */}
+      {connectionState !== 'connected' && (
+        <div className="relative z-20 px-3 sm:px-5 pt-2 flex justify-center pointer-events-none">
+          <div
+            className={`pointer-events-auto flex flex-wrap items-center gap-2.5 px-3.5 py-2 rounded-2xl border-2 border-white shadow-lg text-xs font-display font-extrabold ${
+              connectionState === 'offline'
+                ? 'bg-[#D95B4D] text-white'
+                : 'bg-[#FFB83D] text-[#3B1805]'
+            }`}
+          >
+            <span className="w-2.5 h-2.5 rounded-full bg-white animate-pulse shrink-0" />
+            <span>
+              {connectionState === 'offline'
+                ? 'Нет подключения к сети. Запуски приостановлены до восстановления.'
+                : 'Переподключение и синхронизация строительной площадки...'}
+            </span>
+            {onReconnect && (
+              <button
+                type="button"
+                disabled={manualReconnecting || isReconnecting}
+                onClick={() => void handleManualReconnect()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white text-[#2E1065] hover:bg-[#FAF1E0] disabled:opacity-60 font-black text-[11px] cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${manualReconnecting || isReconnecting ? 'animate-spin' : ''}`}
+                />
+                <span>Переподключиться</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* MINIMAL TELEMETRY ONLY WHEN AIMING OR USING DYNAMITE */}
       <div className="relative z-10 px-3 sm:px-5 pt-2 flex justify-start pointer-events-none">

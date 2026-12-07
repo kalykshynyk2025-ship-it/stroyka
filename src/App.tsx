@@ -253,10 +253,13 @@ export default function App() {
     const isSpectating = !arenaTeam.members.some((m) => m.id === profile.id);
     content = (
       <SlingshotArena3D
+        key={arenaTeam.id}
         team={arenaTeam}
         player={profile}
         isSpectating={isSpectating}
         connectionState={citySync.connectionState}
+        isReconnecting={citySync.isReconnecting}
+        onReconnect={() => citySync.reconnectAndResync(arenaTeam.id)}
         onPublishPresence={citySync.publishTeamPresence}
         teamChat={citySync.city.teamChats[arenaTeam.id] ?? []}
         cityChat={citySync.city.cityChat}
