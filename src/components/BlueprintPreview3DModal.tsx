@@ -222,7 +222,7 @@ export const BlueprintPreview3DModal: React.FC<BlueprintPreview3DModalProps> = (
   }, [reqMaterials]);
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+    <div className="fixed inset-0 z-50 bg-slate-950/70 flex items-center justify-center p-3 sm:p-5">
       <div className="bg-[#FAF5EB] border-4 border-white rounded-3xl max-w-4xl w-full max-h-[92vh] overflow-hidden shadow-2xl flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 px-4 py-3 bg-[#EDE2CE] border-b-2 border-[#D9C7A8]">
@@ -259,7 +259,7 @@ export const BlueprintPreview3DModal: React.FC<BlueprintPreview3DModalProps> = (
           <div className="lg:col-span-7 flex flex-col gap-2">
             <div className="relative rounded-2xl overflow-hidden border-2 border-[#C7DDF0] bg-[#DDF1FF] h-[280px] sm:h-[360px]">
               <div ref={mountRef} className="w-full h-full" />
-              <div className="absolute top-2.5 left-2.5 bg-white/90 backdrop-blur px-2.5 py-1 rounded-xl text-[11px] font-bold text-slate-700 flex items-center gap-1.5 shadow">
+              <div className="absolute top-2.5 left-2.5 bg-white/95 px-2.5 py-1 rounded-xl text-[11px] font-bold text-slate-700 flex items-center gap-1.5 shadow">
                 <Eye className="w-3.5 h-3.5 text-[#7548E8]" />
                 Вращайте мышью / пальцем · колёсико = зум
               </div>

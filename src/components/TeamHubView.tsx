@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -158,6 +158,14 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
   const [editorInitialBlueprint, setEditorInitialBlueprint] = useState<CustomBlueprint | null | undefined>(undefined);
 
   const isCaptain = myTeam?.captainId === player.id;
+  const isCreator = Boolean(
+    myTeam && (myTeam.creatorUid ? myTeam.creatorUid === player.id : myTeam.captainId === player.id),
+  );
+
+  useEffect(() => {
+    setTab(initialTab === 'manage' && !myTeam ? 'teams' : initialTab);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTab]);
   const myMember = myTeam?.members.find((m) => m.id === player.id);
   const canAccept = isCaptain || myMember?.role === 'helper';
   const myTeamCaptain = myTeam?.members.find((m) => m.id === myTeam.captainId || m.role === 'captain');
@@ -491,14 +499,18 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                             <button
                               type="button"
                               onClick={async () => {
-                                if (submitting) return;
+                                if (submitting || isFull) return;
                                 setErrorMsg('');
                                 setSubmitting(true);
                                 try {
                                   const msg = await onRequestJoin(t.id);
                                   if (typeof msg === 'string') showNotice(msg);
-                                  else if (t.openJoin) showNotice(`Вы вступили в команду «${t.name}»!`);
-                                  else showNotice('Заявка отправлена капитану команды!');
+                                  else if (t.openJoin) {
+                                    showNotice(`Вы вступили в команду «${t.name}»!`);
+                                    setTab('manage');
+                                  } else {
+                                    showNotice('Заявка отправлена капитану команды!');
+                                  }
                                 } catch (err) {
                                   setErrorMsg(
                                     err instanceof Error && err.message
@@ -509,18 +521,20 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                                   setSubmitting(false);
                                 }
                               }}
-                              disabled={requested || submitting}
-                              className={`flex-1 py-2.5 rounded-xl font-display font-extrabold text-xs cursor-pointer disabled:opacity-60 ${
-                                requested
+                              disabled={requested || submitting || (isFull && t.openJoin)}
+                              className={`flex-1 py-2.5 rounded-xl font-display font-extrabold text-xs cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                                requested || (isFull && t.openJoin)
                                   ? 'bg-slate-200 text-slate-500'
                                   : 'bg-[#7548E8] text-white shadow-[0_3px_0_#4C24B5]'
                               }`}
                             >
                               {requested
                                 ? 'Заявка отправлена'
-                                : t.openJoin
-                                ? 'Вступить в команду'
-                                : 'Подать заявку'}
+                                : isFull && t.openJoin
+                                  ? 'Мест нет'
+                                  : t.openJoin
+                                    ? 'Вступить в команду'
+                                    : 'Подать заявку'}
                             </button>
                           )}
                           <button
@@ -960,35 +974,39 @@ export const TeamHubView: React.FC<TeamHubViewProps> = ({
                   </div>
                 )}
 
-                {/* Captain Danger Zone: Reset Project / Delete Team */}
-                {isCaptain ? (
+                {/* Captain & Creator Danger Zone: Reset Project / Delete Team */}
+                {isCaptain || isCreator ? (
                   <div className="bg-rose-50/90 border-2 border-rose-200 rounded-2xl p-4 space-y-2.5">
                     <div className="text-xs font-extrabold text-[#9E2F23] uppercase">
-                      Управление строительным проектом (только капитан)
+                      Управление строительным проектом
                     </div>
                     <p className="text-[11px] text-slate-700 leading-relaxed">
-                      При очистке проекта обнуляются блоки, чертёж, прогресс и игровые баллы капитана. Личные аккаунты участников сохраняются.
+                      При очистке проекта обнуляются блоки, чертёж, прогресс и игровые баллы капитана. Удалить команду полностью может только её создатель. Личные аккаунты участников сохраняются.
                     </p>
                     <div className="flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setResetBlueprintChoice('free');
-                          setProjectModal('reset');
-                        }}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Удалить проект и начать с нуля</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setProjectModal('delete')}
-                        className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Удалить команду</span>
-                      </button>
+                      {isCaptain && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setResetBlueprintChoice('free');
+                            setProjectModal('reset');
+                          }}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Удалить проект и начать с нуля</span>
+                        </button>
+                      )}
+                      {isCreator && (
+                        <button
+                          type="button"
+                          onClick={() => setProjectModal('delete')}
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-extrabold text-xs flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Удалить команду</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : (

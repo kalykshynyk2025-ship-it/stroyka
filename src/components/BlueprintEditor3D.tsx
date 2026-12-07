@@ -441,7 +441,7 @@ export const BlueprintEditor3D: React.FC<BlueprintEditor3DProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-2 sm:p-4">
       <div className="bg-[#FAF5EB] border-4 border-white rounded-3xl max-w-6xl w-full max-h-[95vh] overflow-hidden shadow-2xl flex flex-col">
         {/* Top bar */}
         <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 bg-[#EDE2CE] border-b-2 border-[#D9C7A8]">

@@ -228,6 +228,19 @@ export default function App() {
         </div>
       </div>
     );
+  } else if (profile && screen === 'arena' && arenaTeam && !citySync.blocksHydratedByTeam[arenaTeam.id]) {
+    content = (
+      <div className="min-h-[100dvh] w-full bg-gradient-to-b from-[#78C6FA] to-[#5BBF4A] flex items-center justify-center p-6">
+        <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl p-6 max-w-md w-full text-center shadow-[0_10px_0_#542DC2] space-y-3">
+          <h2 className="font-display text-xl font-black text-[#2E1065]">
+            Загружаем постройку «{arenaTeam.name}»...
+          </h2>
+          <p className="text-sm text-slate-700">
+            Получаем актуальный снимок установленных блоков и позиций команды с сервера.
+          </p>
+        </div>
+      </div>
+    );
   } else if (profile && screen === 'arena' && arenaTeam) {
     const isSpectating = !arenaTeam.members.some((m) => m.id === profile.id);
     content = (

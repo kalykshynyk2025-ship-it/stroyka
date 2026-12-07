@@ -549,6 +549,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   }, []);
 
   const isCaptain = team.captainId === player.id;
+  const isCreator = team.creatorUid ? team.creatorUid === player.id : team.captainId === player.id;
   const isDynamiteSelected = selectedTool === 'dynamite';
   const activeShape: ShapeId = isDynamiteSelected ? 'cube' : selectedTool;
   const isDynamiteLocked =
@@ -668,6 +669,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       {
         mesh: THREE.Group;
         body: CANNON.Body;
+        baseMass: number;
         meta: PlacedBlock3D;
         spawnedAtMs: number;
         isFreshLocalLaunch: boolean;
@@ -1066,34 +1068,94 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     return false;
   };
 
+  const pruneStaticStaticConstraints = () => {
+    const world = worldRef.current;
+    if (!world) return;
+    const kept: typeof lockConstraintsRef.current = [];
+    for (const item of lockConstraintsRef.current) {
+      const a = blockEntitiesRef.current.get(item.idA);
+      const b = blockEntitiesRef.current.get(item.idB);
+      if (
+        !a ||
+        !b ||
+        (a.body.type === CANNON.Body.STATIC && b.body.type === CANNON.Body.STATIC)
+      ) {
+        world.removeConstraint(item.constraint);
+      } else {
+        kept.push(item);
+      }
+    }
+    lockConstraintsRef.current = kept;
+  };
+
+  const countGraphLinks = (): number => {
+    let edges = 0;
+    for (const s of lockLinksRef.current.values()) edges += s.size;
+    return Math.floor(edges / 2);
+  };
+
+  const lockEntityStatic = (ent: {
+    body: CANNON.Body;
+    baseMass: number;
+    meta: PlacedBlock3D;
+    magnetEnabled: boolean;
+  }) => {
+    ent.body.velocity.set(0, 0, 0);
+    ent.body.angularVelocity.set(0, 0, 0);
+    ent.body.force.set(0, 0, 0);
+    ent.body.torque.set(0, 0, 0);
+    if (ent.body.type !== CANNON.Body.STATIC) {
+      ent.body.type = CANNON.Body.STATIC;
+      ent.body.mass = 0;
+      ent.body.updateMassProperties();
+    }
+    ent.body.linearDamping = 0.85;
+    ent.body.angularDamping = 0.95;
+    ent.body.sleep();
+    ent.magnetEnabled = false;
+    ent.meta.settled = true;
+    ent.meta.status = 'locked';
+    pruneStaticStaticConstraints();
+  };
+
+  const unlockEntityDynamic = (ent: {
+    body: CANNON.Body;
+    baseMass: number;
+    meta: PlacedBlock3D;
+  }) => {
+    if (ent.body.type !== CANNON.Body.DYNAMIC) {
+      ent.body.type = CANNON.Body.DYNAMIC;
+      ent.body.mass = Math.max(0.4, ent.baseMass || 1.2);
+      ent.body.updateMassProperties();
+    }
+    ent.body.linearDamping = 0.06;
+    ent.body.angularDamping = 0.22;
+    ent.body.wakeUp();
+    ent.meta.settled = false;
+    ent.meta.status = 'settling';
+  };
+
   const lockToFoundation = (blockId: string) => {
     const world = worldRef.current;
-    const foundationBody = foundationBodyRef.current;
     const ent = blockEntitiesRef.current.get(blockId);
-    if (!world || !foundationBody || !ent || ent.lockedToFoundation) return;
+    if (!world || !ent || ent.lockedToFoundation) return;
 
     const elDef = ELEMENT_MAP[ent.meta.shapeId] ?? ELEMENT_MAP.cube;
     const elH = elDef.size[1] * (ent.meta.scale?.[1] ?? 1);
-    const minCenterY = 0.4 + elH / 2 + 0.008;
+    const minCenterY = 0.4 + elH / 2 + 0.004;
     if (ent.body.position.y < minCenterY) {
       ent.body.position.y = minCenterY;
     }
 
-    ent.body.velocity.set(0, 0, 0);
-    ent.body.angularVelocity.set(0, 0, 0);
-    ent.body.linearDamping = 0.78;
-    ent.body.angularDamping = 0.92;
-    const constraint = new CANNON.LockConstraint(ent.body, foundationBody, {
-      maxForce: 5e5,
-    });
-    world.addConstraint(constraint);
-    foundationConstraintsRef.current.set(blockId, constraint);
+    const oldCons = foundationConstraintsRef.current.get(blockId);
+    if (oldCons) {
+      world.removeConstraint(oldCons);
+      foundationConstraintsRef.current.delete(blockId);
+    }
     ent.lockedToFoundation = true;
     ent.meta.isFoundation = true;
-    ent.meta.settled = true;
     ent.meta.onPlot = true;
-    ent.magnetEnabled = false;
-    ent.body.sleep();
+    lockEntityStatic(ent);
     dirtySyncIdsRef.current.add(blockId);
   };
 
@@ -1104,17 +1166,6 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const entB = blockEntitiesRef.current.get(idB);
     if (!entA || !entB) return false;
 
-    entA.body.velocity.set(0, 0, 0);
-    entA.body.angularVelocity.set(0, 0, 0);
-    entA.body.linearDamping = 0.75;
-    entA.body.angularDamping = 0.9;
-
-    const constraint = new CANNON.LockConstraint(entA.body, entB.body, {
-      maxForce: 4e4,
-    });
-    world.addConstraint(constraint);
-    lockConstraintsRef.current.push({ idA, idB, constraint });
-
     if (!lockLinksRef.current.has(idA)) lockLinksRef.current.set(idA, new Set());
     if (!lockLinksRef.current.has(idB)) lockLinksRef.current.set(idB, new Set());
     lockLinksRef.current.get(idA)!.add(idB);
@@ -1123,19 +1174,37 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     entA.meta.magnetLinks = Array.from(lockLinksRef.current.get(idA)!);
     entB.meta.magnetLinks = Array.from(lockLinksRef.current.get(idB)!);
 
-    if (entB.meta.settled || entB.body.sleepState === CANNON.Body.SLEEPING) {
-      entB.body.velocity.set(0, 0, 0);
-      entB.body.angularVelocity.set(0, 0, 0);
-      entA.meta.settled = true;
-      entA.body.sleep();
-      entB.body.sleep();
+    const bIsStaticOrSettled =
+      entB.body.type === CANNON.Body.STATIC ||
+      entB.meta.status === 'locked' ||
+      entB.meta.settled ||
+      entB.body.sleepState === CANNON.Body.SLEEPING;
+
+    if (bIsStaticOrSettled) {
+      // Snap-attached to an already stationary/static structure: immediately freeze both cleanly with zero jitter
+      entA.meta.onPlot = true;
+      lockEntityStatic(entA);
+      if (entB.meta.onPlot) lockEntityStatic(entB);
+    } else if (
+      entA.body.type === CANNON.Body.DYNAMIC &&
+      entB.body.type === CANNON.Body.DYNAMIC
+    ) {
+      entA.body.velocity.set(0, 0, 0);
+      entA.body.angularVelocity.set(0, 0, 0);
+      entA.body.linearDamping = 0.75;
+      entA.body.angularDamping = 0.9;
+      const constraint = new CANNON.LockConstraint(entA.body, entB.body, {
+        maxForce: 4e4,
+      });
+      world.addConstraint(constraint);
+      lockConstraintsRef.current.push({ idA, idB, constraint });
     }
 
     if (markDirty) {
       dirtySyncIdsRef.current.add(idA);
       dirtySyncIdsRef.current.add(idB);
     }
-    setMagnetLinksCount(lockConstraintsRef.current.length);
+    setMagnetLinksCount(countGraphLinks());
     return true;
   };
 
@@ -1179,29 +1248,25 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
     });
 
+    const baseMass = Math.max(0.4, body.mass || 1.2);
     world.addBody(body);
+
+    const isLockedFromServer =
+      !isFreshLaunch &&
+      (block.status === 'locked' || (block.settled && block.onPlot && block.status !== 'settling'));
 
     const isRecentRemoteFlight =
       !isFreshLaunch &&
       !block.settled &&
+      block.status !== 'locked' &&
       Array.isArray(block.velocity) &&
       block.velocity.length === 3 &&
-      Date.now() - block.createdAt < 4500;
+      Date.now() - block.createdAt < 4000;
 
-    if (isRecentRemoteFlight && block.velocity) {
-      body.velocity.set(block.velocity[0], block.velocity[1], block.velocity[2]);
-      body.wakeUp();
-    } else if (block.settled) {
-      body.velocity.set(0, 0, 0);
-      body.angularVelocity.set(0, 0, 0);
-      body.linearDamping = 0.78;
-      body.angularDamping = 0.92;
-      body.sleep();
-    }
-
-    blockEntitiesRef.current.set(block.id, {
+    const entityRecord = {
       mesh,
       body,
+      baseMass,
       meta: { ...block },
       spawnedAtMs: performance.now(),
       isFreshLocalLaunch: isFreshLaunch,
@@ -1209,7 +1274,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       lockedToFoundation: false,
       blueprintSoundPlayed: Boolean(block.blueprintSlotId),
       wrongSpotChecked: !isFreshLaunch,
-    });
+    };
+    blockEntitiesRef.current.set(block.id, entityRecord);
+
+    if (isRecentRemoteFlight && block.velocity) {
+      body.velocity.set(block.velocity[0], block.velocity[1], block.velocity[2]);
+      body.wakeUp();
+    } else if (isLockedFromServer) {
+      lockEntityStatic(entityRecord);
+    } else if (block.settled) {
+      body.velocity.set(0, 0, 0);
+      body.angularVelocity.set(0, 0, 0);
+      body.linearDamping = 0.78;
+      body.angularDamping = 0.92;
+      body.sleep();
+    }
 
     if (block.isFoundation && block.onPlot) {
       const elH = (ELEMENT_MAP[block.shapeId]?.size[1] ?? 0.5) * (block.scale?.[1] ?? 1);
@@ -1259,7 +1338,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
       lockLinksRef.current.delete(blockId);
     }
-    setMagnetLinksCount(lockConstraintsRef.current.length);
+    setMagnetLinksCount(countGraphLinks());
 
     scene.remove(ent.mesh);
     world.removeBody(ent.body);
@@ -1351,17 +1430,25 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
     }
 
-    // 3. Wake up all blocks; release damping & apply natural downward/blast motion on unsupported ones
+    // 3. Keep supported blocks rock-solid STATIC; unlock ONLY unsupported blocks so they fall naturally under gravity
     for (const [id, ent] of blockEntitiesRef.current.entries()) {
-      ent.body.wakeUp();
       const isSupported = supportedIds.has(id);
 
       if (!isSupported) {
-        ent.body.linearDamping = 0.06;
-        ent.body.angularDamping = 0.22;
+        // Remove any lingering links to supported blocks before dropping under gravity
+        const neighbors = lockLinksRef.current.get(id);
+        if (neighbors) {
+          for (const nId of Array.from(neighbors)) {
+            if (supportedIds.has(nId)) {
+              neighbors.delete(nId);
+              lockLinksRef.current.get(nId)?.delete(id);
+            }
+          }
+          ent.meta.magnetLinks = Array.from(neighbors);
+        }
+        unlockEntityDynamic(ent);
         ent.magnetEnabled = false;
         ent.magnetSuppressUntilMs = nowMs + 650;
-        ent.meta.settled = false;
         ent.body.velocity.y = Math.min(ent.body.velocity.y, -0.35);
 
         if (epicenter) {
@@ -1370,25 +1457,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           const dz = ent.body.position.z - epicenter.z;
           const dist = Math.hypot(dx, dy, dz);
           if (dist < blastRadius * 2.1 && dist > 0.05) {
-            const push = Math.max(0.35, 1.5 * (1 - dist / (blastRadius * 2.1)));
+            const push = Math.max(0.25, 1.15 * (1 - dist / (blastRadius * 2.1)));
             ent.body.velocity.x += (dx / dist) * push;
             ent.body.velocity.z += (dz / dist) * push;
           }
         }
         dirtySyncIdsRef.current.add(id);
         localModifiedIdsRef.current.add(id);
-      } else if (epicenter) {
-        const dist = Math.hypot(
-          ent.body.position.x - epicenter.x,
-          ent.body.position.y - epicenter.y,
-          ent.body.position.z - epicenter.z,
-        );
-        if (dist < blastRadius * 1.8) {
-          dirtySyncIdsRef.current.add(id);
-          localModifiedIdsRef.current.add(id);
+      } else {
+        // Supported block stays completely stationary — zero spontaneous wakeup or flying
+        if (ent.meta.settled && ent.meta.onPlot) {
+          lockEntityStatic(ent);
         }
       }
     }
+    setMagnetLinksCount(countGraphLinks());
   };
 
   useEffect(() => {
@@ -1447,18 +1530,30 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                   ent.body.quaternion.set(...b.quaternion);
                 }
               }
-              if (b.settled) {
+              const isRemoteLocked =
+                b.status === 'locked' || (b.settled && b.onPlot && b.status !== 'settling');
+              if (isRemoteLocked) {
+                ent.meta.onPlot = b.onPlot;
+                lockEntityStatic(ent);
+              } else if (b.settled) {
                 ent.body.velocity.set(0, 0, 0);
                 ent.body.angularVelocity.set(0, 0, 0);
                 ent.body.linearDamping = 0.78;
                 ent.body.angularDamping = 0.92;
                 ent.body.sleep();
+              } else if (b.status === 'settling') {
+                unlockEntityDynamic(ent);
+                if (Array.isArray(b.velocity)) {
+                  ent.body.velocity.set(b.velocity[0], b.velocity[1], b.velocity[2]);
+                }
               } else if (Array.isArray(b.velocity)) {
+                if (ent.body.type === CANNON.Body.STATIC) unlockEntityDynamic(ent);
                 ent.body.wakeUp();
                 ent.body.velocity.set(b.velocity[0], b.velocity[1], b.velocity[2]);
               }
-              ent.meta.settled = b.settled;
+              ent.meta.settled = b.settled || isRemoteLocked;
               ent.meta.onPlot = b.onPlot;
+              ent.meta.status = isRemoteLocked ? 'locked' : (b.status ?? (b.settled ? 'settling' : 'flying'));
               ent.meta.blueprintSlotId = b.blueprintSlotId ?? null;
               ent.meta.accuracyBonus = b.accuracyBonus ?? ent.meta.accuracyBonus ?? 0;
               if (b.isFoundation && b.onPlot && !ent.lockedToFoundation) {
@@ -2612,6 +2707,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           ent.body.quaternion.w,
         );
 
+        // Already statically locked blocks stay pinned with zero drift and zero redundant syncs
+        if (ent.body.type === CANNON.Body.STATIC && ent.meta.status === 'locked') {
+          continue;
+        }
+
         const bx = ent.body.position.x;
         const by = ent.body.position.y;
         const bz = ent.body.position.z;
@@ -2619,15 +2719,21 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         const speed = ent.body.velocity.length();
         const angSpeed = ent.body.angularVelocity.length();
         const wasSettled = ent.meta.settled;
-        if (inPlot && nowMs - ent.spawnedAtMs > 650 && speed < 0.18 && angSpeed < 0.22 && ent.body.sleepState !== CANNON.Body.SLEEPING) {
-          ent.body.velocity.scale(0.65, ent.body.velocity);
-          ent.body.angularVelocity.scale(0.5, ent.body.angularVelocity);
-          if (speed < 0.06 && angSpeed < 0.08) {
-            ent.body.velocity.set(0, 0, 0);
-            ent.body.angularVelocity.set(0, 0, 0);
-            ent.body.linearDamping = 0.72;
-            ent.body.angularDamping = 0.88;
-            ent.body.sleep();
+        if (inPlot && nowMs - ent.spawnedAtMs > 650 && speed < 0.22 && angSpeed < 0.28) {
+          ent.body.velocity.scale(0.6, ent.body.velocity);
+          ent.body.angularVelocity.scale(0.45, ent.body.angularVelocity);
+          if (speed < 0.08 && angSpeed < 0.1) {
+            ent.meta.position = [bx, by, bz];
+            ent.meta.quaternion = [
+              ent.body.quaternion.x,
+              ent.body.quaternion.y,
+              ent.body.quaternion.z,
+              ent.body.quaternion.w,
+            ];
+            ent.meta.onPlot = true;
+            lockEntityStatic(ent);
+            dirtySyncIdsRef.current.add(id);
+            continue;
           }
         }
         const nowSettled =
@@ -2641,6 +2747,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         ];
         ent.meta.onPlot = inPlot;
         ent.meta.settled = nowSettled;
+        ent.meta.status = nowSettled && inPlot ? 'locked' : nowSettled ? 'settling' : 'flying';
 
         if (!nowSettled || !wasSettled) {
           dirtySyncIdsRef.current.add(id);
@@ -3378,6 +3485,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       ownerColor: cfg.player.color,
       settled: false,
       onPlot: false,
+      status: 'flying',
       isFoundation: false,
       magnetLinks: [],
       blueprintSlotId: null,
@@ -3945,14 +4053,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             </button>
           )}
 
-          {!isSpectating && isCaptain && (
+          {!isSpectating && (isCaptain || isCreator) && (
             <button
               onClick={() => {
                 setCaptainActionStep('menu');
                 setResetNextBlueprint('free');
                 setCaptainProjectModalOpen(true);
               }}
-              title="Управление проектом и командой (капитан)"
+              title="Управление проектом и командой"
               className="min-h-[40px] h-10 px-2.5 sm:px-3 rounded-2xl bg-[#F5E8D0]/[0.94] hover:bg-white border-2 border-white text-[#D95B4D] font-display font-extrabold text-xs flex items-center gap-1 shadow-[0_3px_0_rgba(117,72,232,0.18)] cursor-pointer"
             >
               <Sliders className="w-4 h-4" />
@@ -4640,12 +4748,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         </div>
       )}
 
-      {/* CAPTAIN PROJECT & TEAM MANAGEMENT MODAL */}
-      {captainProjectModalOpen && isCaptain && (
+      {/* CAPTAIN & CREATOR PROJECT MANAGEMENT MODAL */}
+      {captainProjectModalOpen && (isCaptain || isCreator) && (
         <div className="fixed inset-0 z-50 bg-slate-950/65 flex items-center justify-center p-4">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
             <div className="bg-[#7548E8] px-5 py-4 flex items-center justify-between text-white">
-              <h3 className="font-display font-black text-lg">Управление проектом (Капитан)</h3>
+              <h3 className="font-display font-black text-lg">Управление проектом</h3>
               <button
                 onClick={() => setCaptainProjectModalOpen(false)}
                 className="p-1.5 rounded-xl bg-white/20 cursor-pointer"
@@ -4657,26 +4765,30 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               {captainActionStep === 'menu' && (
                 <>
                   <p className="text-xs text-slate-700 leading-relaxed">
-                    Вы можете полностью очистить стройплощадку и начать новый дом с чистого листа или распустить команду.
+                    Капитан может полностью очистить стройплощадку и начать новый дом с чистого листа. Удалить команду целиком может только её создатель.
                   </p>
-                  <button
-                    onClick={() => setCaptainActionStep('confirm_reset')}
-                    className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#C97C10] cursor-pointer"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                    <span>Удалить проект и начать с пустой площадки</span>
-                  </button>
-                  <button
-                    onClick={() => setCaptainActionStep('confirm_delete')}
-                    className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#9E2F23] cursor-pointer"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                    <span>Удалить команду</span>
-                  </button>
+                  {isCaptain && (
+                    <button
+                      onClick={() => setCaptainActionStep('confirm_reset')}
+                      className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#FFB83D] hover:bg-[#FFCA63] text-[#3B1805] font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#C97C10] cursor-pointer"
+                    >
+                      <RefreshCw className="w-4 h-4" />
+                      <span>Удалить проект и начать с пустой площадки</span>
+                    </button>
+                  )}
+                  {isCreator && (
+                    <button
+                      onClick={() => setCaptainActionStep('confirm_delete')}
+                      className="w-full min-h-[46px] p-3.5 rounded-2xl bg-[#D95B4D] hover:bg-[#C24538] text-white font-display font-black text-sm flex items-center justify-center gap-2 shadow-[0_4px_0_#9E2F23] cursor-pointer"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      <span>Удалить команду</span>
+                    </button>
+                  )}
                 </>
               )}
 
-              {captainActionStep === 'confirm_reset' && (
+              {captainActionStep === 'confirm_reset' && isCaptain && (
                 <div className="space-y-3">
                   <div className="p-3 rounded-2xl bg-amber-50 border border-amber-300 text-xs text-amber-950 space-y-1.5">
                     <div className="font-extrabold flex items-center gap-1.5 text-[#9E2F23]">
@@ -4731,6 +4843,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                           setCaptainProjectModalOpen(false);
                           soundEngine.playChime();
                           showToast('Проект очищен! Начинаем с пустой площадки.');
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error && err.message
+                              ? err.message
+                              : 'Не удалось сбросить проект. Попробуйте ещё раз.';
+                          showToast(msg);
                         } finally {
                           setCaptainActionBusy(false);
                         }
@@ -4743,7 +4861,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 </div>
               )}
 
-              {captainActionStep === 'confirm_delete' && (
+              {captainActionStep === 'confirm_delete' && isCreator && (
                 <div className="space-y-3">
                   <div className="p-3 rounded-2xl bg-rose-50 border border-rose-300 text-xs text-rose-950 space-y-1">
                     <div className="font-extrabold flex items-center gap-1.5">
@@ -4769,6 +4887,12 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                         try {
                           await onDeleteTeam(team.id);
                           setCaptainProjectModalOpen(false);
+                        } catch (err) {
+                          const msg =
+                            err instanceof Error && err.message
+                              ? err.message
+                              : 'Не удалось удалить команду. Удалить может только создатель.';
+                          showToast(msg);
                         } finally {
                           setCaptainActionBusy(false);
                         }

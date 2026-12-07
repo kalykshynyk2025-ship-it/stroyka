@@ -485,26 +485,26 @@ function makeSlot(id: string, label: string, side: PlotSide, x: number, z: numbe
 
 export function createDefaultSlingshotSlots(): SlingshotSlot[] {
   return [
-    makeSlot('slot-sw', 'Юго-Запад (Капитан)', 'south', -3.0, 5.15),
-    makeSlot('slot-se', 'Юго-Восток', 'south', 3.0, 5.15),
-    makeSlot('slot-nw', 'Северо-Запад', 'north', -3.0, -5.15),
-    makeSlot('slot-ne', 'Северо-Восток', 'north', 3.0, -5.15),
+    makeSlot('slot-south', 'Юг (Создатель)', 'south', 0, 5.35),
+    makeSlot('slot-north', 'Север (Напротив)', 'north', 0, -5.35),
+    makeSlot('slot-west', 'Запад', 'west', -5.85, 0),
+    makeSlot('slot-east', 'Восток', 'east', 5.85, 0),
   ];
 }
 
 export const EXTRA_SLINGSHOT_CANDIDATES: Omit<SlingshotSlot, 'playerId'>[] = [
-  makeSlot('slot-s-mid', 'Юг · Центр', 'south', 0, 5.35),
-  makeSlot('slot-n-mid', 'Север · Центр', 'north', 0, -5.35),
-  makeSlot('slot-w-1', 'Запад · Юг', 'west', -5.85, 2.1),
-  makeSlot('slot-w-2', 'Запад · Центр', 'west', -5.95, 0),
-  makeSlot('slot-w-3', 'Запад · Север', 'west', -5.85, -2.1),
-  makeSlot('slot-e-1', 'Восток · Юг', 'east', 5.85, 2.1),
-  makeSlot('slot-e-2', 'Восток · Центр', 'east', 5.95, 0),
-  makeSlot('slot-e-3', 'Восток · Север', 'east', 5.85, -2.1),
+  makeSlot('slot-sw', 'Юг · Левый', 'south', -3.0, 5.15),
+  makeSlot('slot-ne', 'Север · Правый', 'north', 3.0, -5.15),
+  makeSlot('slot-se', 'Юг · Правый', 'south', 3.0, 5.15),
+  makeSlot('slot-nw', 'Север · Левый', 'north', -3.0, -5.15),
+  makeSlot('slot-w-1', 'Запад · Юг', 'west', -5.85, 2.3),
+  makeSlot('slot-e-3', 'Восток · Север', 'east', 5.85, -2.3),
+  makeSlot('slot-w-3', 'Запад · Север', 'west', -5.85, -2.3),
+  makeSlot('slot-e-1', 'Восток · Юг', 'east', 5.85, 2.3),
   makeSlot('slot-sw-out', 'Юг · Левый край', 'south', -4.8, 5.15),
+  makeSlot('slot-ne-out', 'Север · Правый край', 'north', 4.8, -5.15),
   makeSlot('slot-se-out', 'Юг · Правый край', 'south', 4.8, 5.15),
   makeSlot('slot-nw-out', 'Север · Левый край', 'north', -4.8, -5.15),
-  makeSlot('slot-ne-out', 'Север · Правый край', 'north', 4.8, -5.15),
 ];
 
 export const CITY_MILESTONES = [

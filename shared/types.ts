@@ -258,6 +258,8 @@ export interface TeamPlayerPresence {
   lastSeenAt: number;
 }
 
+export type BlockSyncStatus = 'flying' | 'settling' | 'locked' | 'deleted';
+
 export interface PlacedBlock3D {
   id: string;
   teamId: string;
@@ -275,6 +277,7 @@ export interface PlacedBlock3D {
   ownerColor: string;
   settled: boolean;
   onPlot: boolean;
+  status?: BlockSyncStatus;
   isFoundation?: boolean;
   magnetLinks?: string[];
   blueprintSlotId?: string | null;

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
@@ -14,10 +14,16 @@ import {
   ThumbsUp,
   Trophy,
   Users,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import { CITY_MILESTONES } from '../../shared/catalog.ts';
 import type { CityState, PlayerProfile, TeamData } from '../../shared/types.ts';
-import { createElementMesh3D, createMaterialBank } from '../utils/blocks3d.ts';
+import {
+  createElementMesh3D,
+  createMaterialBank,
+  type MaterialBank,
+} from '../utils/blocks3d.ts';
 
 interface CityMap3DProps {
   city: CityState;
@@ -43,6 +49,19 @@ function getPlotWorldCenter(plotIndex: number): [number, number] {
   const worldX = px + (px >= 0 ? 3 : -3);
   const worldZ = pz + (pz >= 0 ? 4 : -4);
   return [worldX, worldZ];
+}
+
+function buildVisualPlotAssignments(teams: TeamData[]): Map<string, number> {
+  const used = new Set<number>();
+  const map = new Map<string, number>();
+  const ordered = [...teams].sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  for (const t of ordered) {
+    let slot = Number.isFinite(t.plotIndex) && t.plotIndex >= 0 ? Math.floor(t.plotIndex) : 0;
+    while (used.has(slot)) slot += 1;
+    used.add(slot);
+    map.set(t.id, slot);
+  }
+  return map;
 }
 
 function createPlotLabelSprite(
@@ -126,6 +145,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [webglFailed, setWebglFailed] = useState(false);
+  const [sceneReadyTick, setSceneReadyTick] = useState(0);
   const [selectedTeamId, setSelectedTeamId] = useState<string | null>(
     myTeamId ?? city.teams[0]?.id ?? null,
   );
@@ -138,13 +158,27 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     target: new THREE.Vector3(0, 1, 0),
     active: false,
   });
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const plotsGroupRef = useRef<THREE.Group | null>(null);
+  const bankRef = useRef<MaterialBank | null>(null);
+  const clickablePlotsRef = useRef<THREE.Object3D[]>([]);
+  const disposablePlotResourcesRef = useRef<Array<{ dispose: () => void }>>([]);
+
+  const visualSlotByTeamId = useMemo(
+    () => buildVisualPlotAssignments(city.teams),
+    [city.teams],
+  );
 
   const selectedTeam: TeamData | undefined =
     city.teams.find((t) => t.id === selectedTeamId) ?? city.teams[0];
 
+  const getVisualSlot = (team: TeamData) =>
+    visualSlotByTeamId.get(team.id) ?? team.plotIndex;
+
   const focusOnTeam = (team: TeamData | undefined) => {
     if (!team) return;
-    const [wx, wz] = getPlotWorldCenter(team.plotIndex);
+    const [wx, wz] = getPlotWorldCenter(getVisualSlot(team));
     const maxY = team.blocks.reduce(
       (acc, b) => (b.onPlot ? Math.max(acc, b.position[1]) : acc),
       1.2,
@@ -170,7 +204,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     let minZ = Infinity;
     let maxZ = -Infinity;
     for (const t of city.teams) {
-      const [wx, wz] = getPlotWorldCenter(t.plotIndex);
+      const [wx, wz] = getPlotWorldCenter(getVisualSlot(t));
       minX = Math.min(minX, wx);
       maxX = Math.max(maxX, wx);
       minZ = Math.min(minZ, wz);
@@ -181,7 +215,22 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     const span = Math.max(24, maxX - minX + 18, maxZ - minZ + 18);
     cameraGoalRef.current = {
       target: new THREE.Vector3(cx, 1.0, cz),
-      pos: new THREE.Vector3(cx, Math.min(42, span * 0.65), cz + Math.min(54, span * 0.85)),
+      pos: new THREE.Vector3(cx, Math.min(48, span * 0.65), cz + Math.min(62, span * 0.85)),
+      active: true,
+    };
+  };
+
+  const zoomCamera = (factor: number) => {
+    const cam = cameraRef.current;
+    const ctrls = controlsRef.current;
+    if (!cam || !ctrls) return;
+    const target = ctrls.target.clone();
+    const offset = cam.position.clone().sub(target);
+    const nextLen = THREE.MathUtils.clamp(offset.length() * factor, 10, 95);
+    offset.setLength(nextLen);
+    cameraGoalRef.current = {
+      target,
+      pos: target.clone().add(offset),
       active: true,
     };
   };
@@ -270,10 +319,15 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.06;
+    controls.enablePan = true;
+    controls.screenSpacePanning = false;
+    controls.panSpeed = 0.9;
     controls.maxPolarAngle = Math.PI / 2 - 0.08;
-    controls.minDistance = 12;
-    controls.maxDistance = 75;
+    controls.minDistance = 10;
+    controls.maxDistance = 95;
     controls.target.set(0, 1, 0);
+    cameraRef.current = camera;
+    controlsRef.current = controls;
 
     // Lighting
     scene.add(new THREE.HemisphereLight('#E0F4FF', '#4D8E3E', 0.88));
@@ -358,86 +412,12 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       scene.add(tg);
     }
 
-    // Team Plots & Built Houses!
-    const clickablePlots: THREE.Object3D[] = [];
-    const disposableSprites: Array<{
-      texture: THREE.CanvasTexture;
-      material: THREE.SpriteMaterial;
-    }> = [];
-    const totalPlotsToShow = Math.max(8, city.teams.length + 2);
-
-    for (let idx = 0; idx < totalPlotsToShow; idx++) {
-      const [worldX, worldZ] = getPlotWorldCenter(idx);
-
-      const team = city.teams.find((t) => t.plotIndex === idx);
-      const plotGroup = new THREE.Group();
-      plotGroup.position.set(worldX, 0, worldZ);
-
-      const pad = new THREE.Mesh(
-        new THREE.BoxGeometry(9.4, 0.3, 7.4),
-        new THREE.MeshStandardMaterial({
-          color: team ? '#E5E0D8' : '#CBD5E1',
-          roughness: 0.85,
-        }),
-      );
-      pad.position.y = 0.15;
-      pad.receiveShadow = true;
-      pad.userData.teamId = team?.id;
-      plotGroup.add(pad);
-      if (team) clickablePlots.push(pad);
-
-      const border = new THREE.Mesh(
-        new THREE.BoxGeometry(9.8, 0.14, 7.8),
-        new THREE.MeshStandardMaterial({
-          color: team ? team.color : '#94A3B8',
-          roughness: 0.5,
-        }),
-      );
-      border.position.y = 0.07;
-      plotGroup.add(border);
-
-      // Render every team's real 3D blocks (with saved scale!) onto their city plot
-      let highestY = 1.6;
-      if (team) {
-        const onPlotBlocks = team.blocks.filter((b) => b.onPlot);
-        for (const blk of onPlotBlocks) {
-          const mesh = createElementMesh3D(
-            blk.shapeId,
-            blk.materialId,
-            bank,
-            blk.ownerColor,
-            blk.scale,
-          );
-          mesh.position.set(
-            blk.position[0],
-            Math.max(0.28, blk.position[1]),
-            blk.position[2],
-          );
-          mesh.quaternion.set(...blk.quaternion);
-          mesh.userData.teamId = team.id;
-          plotGroup.add(mesh);
-          clickablePlots.push(mesh);
-          highestY = Math.max(highestY, blk.position[1] + 1.4);
-        }
-
-        const statusLabel = team.completedHouse
-          ? `Дом сдан · ${onPlotBlocks.length} бл.`
-          : `Стройка · ${onPlotBlocks.length} бл. · ${team.score} очк.`;
-        const label = createPlotLabelSprite(
-          team.name,
-          statusLabel,
-          team.color,
-          Boolean(team.completedHouse),
-        );
-        label.sprite.position.set(0, Math.min(10.5, highestY + 1.4), 0);
-        label.sprite.userData.teamId = team.id;
-        plotGroup.add(label.sprite);
-        clickablePlots.push(label.sprite);
-        disposableSprites.push({ texture: label.texture, material: label.material });
-      }
-
-      scene.add(plotGroup);
-    }
+    // Dynamic Team Plots Group (updated in separate effect without resetting camera/WebGL!)
+    const plotsGroup = new THREE.Group();
+    scene.add(plotsGroup);
+    plotsGroupRef.current = plotsGroup;
+    bankRef.current = bank;
+    setSceneReadyTick((t) => t + 1);
 
     // Raycast click to select team plot in 3D
     const raycaster = new THREE.Raycaster();
@@ -453,7 +433,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
       mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
       raycaster.setFromCamera(mouse, camera);
-      const hits = raycaster.intersectObjects(clickablePlots, true);
+      const hits = raycaster.intersectObjects(clickablePlotsRef.current, true);
       if (hits.length > 0) {
         let obj: THREE.Object3D | null = hits[0].object;
         while (obj && !obj.userData.teamId) obj = obj.parent;
@@ -542,10 +522,13 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       controls.dispose();
-      for (const s of disposableSprites) {
-        s.texture.dispose();
-        s.material.dispose();
-      }
+      for (const r of disposablePlotResourcesRef.current) r.dispose();
+      disposablePlotResourcesRef.current = [];
+      clickablePlotsRef.current = [];
+      plotsGroupRef.current = null;
+      bankRef.current = null;
+      cameraRef.current = null;
+      controlsRef.current = null;
       bank.dispose();
       envTex.dispose();
       stripeMat.dispose();
@@ -554,7 +537,107 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [city.teams]);
+  }, []);
+
+  // Incrementally rebuild ONLY team plots & houses when Firestore teams/blocks change (keeps camera intact!)
+  useEffect(() => {
+    const plotsGroup = plotsGroupRef.current;
+    const bank = bankRef.current;
+    if (!plotsGroup || !bank) return;
+
+    while (plotsGroup.children.length > 0) {
+      plotsGroup.remove(plotsGroup.children[0]);
+    }
+    for (const r of disposablePlotResourcesRef.current) r.dispose();
+    disposablePlotResourcesRef.current = [];
+    const nextClickable: THREE.Object3D[] = [];
+    const disposables: Array<{ dispose: () => void }> = [];
+
+    const teamByVisualSlot = new Map<number, TeamData>();
+    let maxAssignedSlot = -1;
+    for (const t of city.teams) {
+      const slot = visualSlotByTeamId.get(t.id) ?? t.plotIndex;
+      teamByVisualSlot.set(slot, t);
+      if (slot > maxAssignedSlot) maxAssignedSlot = slot;
+    }
+
+    const totalPlotsToShow = Math.max(8, maxAssignedSlot + 3, city.teams.length + 2);
+    const padGeo = new THREE.BoxGeometry(9.4, 0.3, 7.4);
+    const borderGeo = new THREE.BoxGeometry(9.8, 0.14, 7.8);
+    disposables.push(padGeo, borderGeo);
+
+    for (let idx = 0; idx < totalPlotsToShow; idx++) {
+      const [worldX, worldZ] = getPlotWorldCenter(idx);
+      const team = teamByVisualSlot.get(idx);
+      const plotGroup = new THREE.Group();
+      plotGroup.position.set(worldX, 0, worldZ);
+
+      const padMat = new THREE.MeshStandardMaterial({
+        color: team ? '#E5E0D8' : '#CBD5E1',
+        roughness: 0.85,
+      });
+      disposables.push(padMat);
+      const pad = new THREE.Mesh(padGeo, padMat);
+      pad.position.y = 0.15;
+      pad.receiveShadow = true;
+      pad.userData.teamId = team?.id;
+      plotGroup.add(pad);
+      if (team) nextClickable.push(pad);
+
+      const borderMat = new THREE.MeshStandardMaterial({
+        color: team ? team.color : '#94A3B8',
+        roughness: 0.5,
+      });
+      disposables.push(borderMat);
+      const border = new THREE.Mesh(borderGeo, borderMat);
+      border.position.y = 0.07;
+      plotGroup.add(border);
+
+      let highestY = 1.6;
+      if (team) {
+        const onPlotBlocks = team.blocks.filter((b) => b.onPlot);
+        for (const blk of onPlotBlocks) {
+          const mesh = createElementMesh3D(
+            blk.shapeId,
+            blk.materialId,
+            bank,
+            blk.ownerColor,
+            blk.scale,
+          );
+          mesh.position.set(
+            blk.position[0],
+            Math.max(0.28, blk.position[1]),
+            blk.position[2],
+          );
+          mesh.quaternion.set(...blk.quaternion);
+          mesh.userData.teamId = team.id;
+          plotGroup.add(mesh);
+          nextClickable.push(mesh);
+          highestY = Math.max(highestY, blk.position[1] + 1.4);
+        }
+
+        const statusLabel = team.completedHouse
+          ? `Дом сдан · ${onPlotBlocks.length} бл.`
+          : `Стройка · ${onPlotBlocks.length} бл. · ${team.score} очк.`;
+        const label = createPlotLabelSprite(
+          team.name,
+          statusLabel,
+          team.color,
+          Boolean(team.completedHouse),
+        );
+        label.sprite.position.set(0, Math.min(10.5, highestY + 1.4), 0);
+        label.sprite.userData.teamId = team.id;
+        plotGroup.add(label.sprite);
+        nextClickable.push(label.sprite);
+        disposables.push(label.texture, label.material);
+      }
+
+      plotsGroup.add(plotGroup);
+    }
+
+    clickablePlotsRef.current = nextClickable;
+    disposablePlotResourcesRef.current = disposables;
+  }, [city.teams, visualSlotByTeamId, sceneReadyTick]);
 
   if (webglFailed) {
     return (
@@ -633,6 +716,25 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
             ))}
           </div>
 
+          <div className="flex items-center gap-1 bg-[#F5E8D0]/[0.94] border-2 border-white rounded-2xl p-1 shadow-[0_4px_0_rgba(117,72,232,0.2)]">
+            <button
+              onClick={() => zoomCamera(0.78)}
+              title="Приблизить карту"
+              aria-label="Приблизить карту"
+              className="h-8 w-8 rounded-xl bg-white/80 hover:bg-white text-[#7548E8] flex items-center justify-center cursor-pointer"
+            >
+              <ZoomIn className="w-4 h-4" />
+            </button>
+            <button
+              onClick={() => zoomCamera(1.28)}
+              title="Отдалить карту"
+              aria-label="Отдалить карту"
+              className="h-8 w-8 rounded-xl bg-white/80 hover:bg-white text-[#7548E8] flex items-center justify-center cursor-pointer"
+            >
+              <ZoomOut className="w-4 h-4" />
+            </button>
+          </div>
+
           <button
             onClick={resetCityOverview}
             className="h-10 px-3 rounded-2xl bg-[#F5E8D0]/[0.94] border-2 border-white text-[#2E1065] font-display font-extrabold text-xs flex items-center gap-1.5 shadow-[0_4px_0_rgba(117,72,232,0.2)] cursor-pointer"
@@ -707,8 +809,7 @@ export const CityMap3D: React.FC<CityMap3DProps> = ({
                       )}
                     </div>
                     <div className="text-xs font-semibold text-slate-600 tabular-nums">
-                      Участок #{selectedTeam.plotIndex + 1} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · В сети: {onlineCount}/{selectedTeam.members.length}
-                      {selectedTeam.projectId ? ` · ${selectedTeam.projectId}` : ''}
+                      Участок #{getVisualSlot(selectedTeam) + 1} · Создатель: {selectedTeam.creatorName || captainMember?.name || 'Строитель'} · {selectedTeam.blocks.filter((b) => b.onPlot).length} бл. · {selectedTeam.score} очк. · В сети: {onlineCount}/{selectedTeam.members.length}
                     </div>
                   </div>
                 </div>

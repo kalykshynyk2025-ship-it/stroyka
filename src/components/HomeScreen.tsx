@@ -1172,7 +1172,7 @@ export const HomeScreen: React.FC<HomeScreenProps> = ({
       )}
 
       {/* OTHER MODALS (Settings, Profile, Collection, Results, Invites) */}
-      {modal && modal !== 'auth' && (
+      {modal && modal !== 'auth' && modal !== 'shop' && (
         <div className="fixed inset-0 z-50 bg-[#1B1038]/55 flex items-center justify-center p-4 overflow-y-auto">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-xl w-full shadow-2xl overflow-hidden my-auto">
             <div className="bg-[#7548E8] px-6 py-4 flex items-center justify-between gap-4 text-white">

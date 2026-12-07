@@ -103,6 +103,7 @@ function generateShopThumbnails(): Partial<Record<MaterialStockKey, string>> {
     envTex.dispose();
     pmrem.dispose();
     renderer.dispose();
+    renderer.forceContextLoss();
     cachedThumbnails = result;
   } catch {
     // Graceful fallback if WebGL context cannot be created in headless browser
@@ -145,9 +146,8 @@ export const MaterialsShopModal: React.FC<MaterialsShopModalProps> = ({
   const [thumbs, setThumbs] = useState<Partial<Record<MaterialStockKey, string>>>({});
 
   const isCaptain = Boolean(team && team.captainId === player.id);
-  const myMember = team?.members.find((m) => m.id === player.id);
   const teamBalance = team?.score ?? 0;
-  const personalBalance = myMember ? Math.min(player.points, myMember.score) : player.points;
+  const personalBalance = Math.max(0, Number(player.points ?? 0));
 
   const [balanceType, setBalanceType] = useState<'team' | 'personal'>(() =>
     isCaptain && teamBalance >= 20 ? 'team' : 'personal',

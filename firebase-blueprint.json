@@ -148,6 +148,7 @@
         "ownerColor": { "type": "string", "minLength": 4, "maxLength": 16 },
         "settled": { "type": "boolean" },
         "onPlot": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["flying", "settling", "locked", "deleted"] },
         "isFoundation": { "type": "boolean" },
         "magnetLinks": { "type": "array" },
         "blueprintSlotId": { "type": "string", "maxLength": 48 },
