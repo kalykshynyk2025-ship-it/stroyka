@@ -3154,34 +3154,54 @@ export function useCitySync({
       },
     ): Promise<boolean> => {
       const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === teamId);
-      if (!p || !team) return false;
+      if (!p) return false;
       const now = Date.now();
-      if (team.dynamiteLock?.active && team.dynamiteLock.expiresAtMs > now) {
-        return false;
-      }
+      const stockKey: MaterialStockKey = params.mode === 'mini' ? 'mini_dynamite' : 'dynamite';
+      const cappedTargetIds =
+        params.mode === 'mini' || params.mode === 'precision'
+          ? params.targetBlockIds.slice(0, 1)
+          : params.targetBlockIds.slice(0, 64);
+
       const lockPayload: DynamiteLockState = {
         active: true,
         mode: params.mode,
         actorId: p.id,
         actorName: p.name,
-        targetBlockIds: params.targetBlockIds.slice(0, 64),
+        targetBlockIds: cappedTargetIds,
         targetPos: params.targetPos,
         radius: params.radius,
         startedAtMs: now,
         expiresAtMs: now + (params.durationMs ?? 2800),
       };
+      const teamRef = doc(db, 'teams', teamId);
       try {
-        await updateDoc(doc(db, 'teams', teamId), {
-          dynamiteLock: lockPayload,
-          updatedAt: serverTimestamp(),
+        return await runTransaction(db, async (tx) => {
+          const tSnap = await tx.get(teamRef);
+          if (!tSnap.exists()) return false;
+          const tData = tSnap.data();
+          const curLock = tData.dynamiteLock as DynamiteLockState | null | undefined;
+          if (curLock?.active && curLock.expiresAtMs > now) {
+            return false;
+          }
+          const materials = {
+            ...createInitialTeamMaterials(),
+            ...((tData.materials ?? {}) as Record<string, number>),
+          } as Record<MaterialStockKey, number>;
+          if (Number(materials[stockKey] ?? 0) <= 0) {
+            return false;
+          }
+          tx.update(teamRef, {
+            dynamiteLock: lockPayload,
+            updatedAt: serverTimestamp(),
+          });
+          return true;
         });
-        return true;
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `teams/${teamId}`);
+        return false;
       }
     },
-    [city.teams],
+    [],
   );
 
   const clearDynamiteLock = useCallback(async (teamId: string) => {
@@ -3195,7 +3215,10 @@ export function useCitySync({
     }
   }, []);
 
-  // Dynamite: supports both 'precision' (1 block) and 'throw' (all blocks in blast radius)
+  // Atomic Dynamite detonation:
+  // - 'mini': consumes 1 mini_dynamite and strictly deletes ONLY 1 target block (neighbors untouched)
+  // - 'precision': consumes 1 dynamite and strictly deletes ONLY 1 target block via drone
+  // - 'throw': consumes 1 dynamite and deletes all valid blocks in blast radius
   const detonateDynamiteArea = useCallback(
     async (
       teamId: string,
@@ -3204,38 +3227,73 @@ export function useCitySync({
       reason?: string,
     ): Promise<boolean> => {
       const p = profileRef.current;
-      const team = city.teams.find((t) => t.id === teamId);
-      if (!p || !team) return false;
-      const dynCount = team.materials.dynamite ?? 0;
-      if (dynCount <= 0) return false;
+      if (!p) return false;
+      const stockKey: MaterialStockKey = mode === 'mini' ? 'mini_dynamite' : 'dynamite';
+      const uniqueIds = Array.from(new Set(blockIds.filter(Boolean)));
+      const requestedIds =
+        mode === 'mini' || mode === 'precision' ? uniqueIds.slice(0, 1) : uniqueIds.slice(0, 64);
+      if ((mode === 'mini' || mode === 'precision') && requestedIds.length === 0) return false;
 
-      const existingIds = new Set(team.blocks.map((b) => b.id));
-      const validIds = Array.from(new Set(blockIds)).filter((id) => existingIds.has(id));
-      if (mode === 'precision' && validIds.length === 0) return false;
+      const teamRef = doc(db, 'teams', teamId);
+      const logId = `log-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const logRef = doc(db, 'teams', teamId, 'scoreLogs', logId);
 
-      const batch = writeBatch(db);
-      for (const bid of validIds) {
-        batch.delete(doc(db, 'teams', teamId, 'blocks', bid));
-      }
-      batch.update(doc(db, 'teams', teamId), {
-        materials: { ...team.materials, dynamite: Math.max(0, dynCount - 1) },
-        dynamiteLock: null,
-        updatedAt: serverTimestamp(),
-      });
-      const logMsg =
-        reason ??
-        (mode === 'precision'
-          ? 'Динамит (дрон): точечное удаление 1 блока'
-          : `Динамит (бросок): разрушено блоков — ${validIds.length}`);
-      writeScoreLog(batch, teamId, p.id, p.name, 0, logMsg, 'dynamite');
       try {
-        await batch.commit();
-        return true;
+        return await runTransaction(db, async (tx) => {
+          const tSnap = await tx.get(teamRef);
+          if (!tSnap.exists()) return false;
+          const tData = tSnap.data();
+          const materials = {
+            ...createInitialTeamMaterials(),
+            ...((tData.materials ?? {}) as Record<string, number>),
+          } as Record<MaterialStockKey, number>;
+          const curCount = Number(materials[stockKey] ?? 0);
+          if (curCount <= 0) return false;
+
+          const blockRefs = requestedIds.map((bid) => doc(db, 'teams', teamId, 'blocks', bid));
+          const blockSnaps = await Promise.all(blockRefs.map((ref) => tx.get(ref)));
+          const existingRefs = blockRefs.filter((_, idx) => blockSnaps[idx].exists());
+
+          if ((mode === 'mini' || mode === 'precision') && existingRefs.length === 0) {
+            tx.update(teamRef, { dynamiteLock: null, updatedAt: serverTimestamp() });
+            return false;
+          }
+
+          for (const ref of existingRefs) {
+            tx.delete(ref);
+          }
+
+          tx.update(teamRef, {
+            materials: { ...materials, [stockKey]: Math.max(0, curCount - 1) },
+            dynamiteLock: null,
+            updatedAt: serverTimestamp(),
+          });
+
+          const logMsg =
+            reason ??
+            (mode === 'mini'
+              ? 'Мини-динамит: точечно уничтожен 1 элемент'
+              : mode === 'precision'
+                ? 'Динамит (дрон): точечное удаление 1 блока'
+                : `Динамит (бросок): разрушено блоков — ${existingRefs.length}`);
+          tx.set(logRef, {
+            id: logId,
+            teamId,
+            playerId: p.id,
+            playerName: sanitizeText(p.name, 24) || 'Игрок',
+            delta: 0,
+            reason: logMsg,
+            category: 'dynamite',
+            createdAt: serverTimestamp(),
+          });
+          return true;
+        });
       } catch (err) {
         handleFirestoreError(err, OperationType.DELETE, `teams/${teamId}/blocks`);
+        return false;
       }
     },
-    [city.teams],
+    [],
   );
 
   const detonateDynamite = useCallback(

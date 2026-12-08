@@ -316,6 +316,55 @@ export function createDynamiteMesh3D(): THREE.Group {
   return group;
 }
 
+export function createMiniDynamiteMesh3D(scale = 1): THREE.Group {
+  const group = new THREE.Group();
+  const baseMat = new THREE.MeshStandardMaterial({ color: '#1E293B', roughness: 0.45, metalness: 0.45 });
+  const bodyMat = new THREE.MeshStandardMaterial({ color: '#F97316', roughness: 0.36, metalness: 0.1 });
+  const stripeMat = new THREE.MeshStandardMaterial({ color: '#DC2626', roughness: 0.38, metalness: 0.08 });
+  const ringMat = new THREE.MeshStandardMaterial({ color: '#FACC15', roughness: 0.3, metalness: 0.25 });
+  const fuseMat = new THREE.MeshStandardMaterial({ color: '#D6C3A5', roughness: 0.9 });
+  const sparkMat = new THREE.MeshBasicMaterial({ color: '#FDE047' });
+
+  // Magnetic clamp pad that attaches directly to the selected block surface
+  const clamp = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.19, 0.06, 16), baseMat);
+  clamp.position.set(0, 0.03, 0);
+  clamp.castShadow = true;
+  group.add(clamp);
+
+  const clampRing = new THREE.Mesh(new THREE.TorusGeometry(0.165, 0.018, 8, 20), ringMat);
+  clampRing.rotation.x = Math.PI / 2;
+  clampRing.position.set(0, 0.055, 0);
+  group.add(clampRing);
+
+  // Compact twin-cap mini charge cylinder
+  const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.105, 0.32, 14), stripeMat);
+  stick.position.set(0, 0.21, 0);
+  stick.castShadow = true;
+  group.add(stick);
+
+  const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.112, 0.112, 0.075, 14), bodyMat);
+  collar.position.set(0, 0.21, 0);
+  group.add(collar);
+
+  const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.1, 0.045, 14), baseMat);
+  cap.position.set(0, 0.385, 0);
+  group.add(cap);
+
+  // Short curved fuse & animated glowing spark
+  const fuse = new THREE.Mesh(new THREE.CylinderGeometry(0.017, 0.017, 0.14, 8), fuseMat);
+  fuse.position.set(0.02, 0.46, 0);
+  fuse.rotation.z = -0.32;
+  group.add(fuse);
+
+  const spark = new THREE.Mesh(new THREE.SphereGeometry(0.055, 10, 10), sparkMat);
+  spark.position.set(0.055, 0.53, 0);
+  spark.userData.isSpark = true;
+  group.add(spark);
+
+  group.scale.setScalar(scale);
+  return group;
+}
+
 export function createCannonBodyForElement(
   shapeId: ShapeId,
   materialId: MaterialId,

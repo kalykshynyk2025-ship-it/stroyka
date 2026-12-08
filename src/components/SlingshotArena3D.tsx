@@ -51,6 +51,7 @@ import {
   evaluateHouseMilestones,
   MATERIAL_3D_MAP,
   MATERIALS_3D,
+  MINI_DYNAMITE_DEF,
 } from '../../shared/catalog.ts';
 import type {
   BlueprintDef,
@@ -76,6 +77,7 @@ import {
   createCannonBodyForElement,
   createElementMesh3D,
   createMaterialBank,
+  createMiniDynamiteMesh3D,
   type MaterialBank,
 } from '../utils/blocks3d.ts';
 import {
@@ -581,7 +583,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const isCaptain = team.captainId === player.id;
   const isCreator = team.creatorUid ? team.creatorUid === player.id : team.captainId === player.id;
   const isDynamiteSelected = selectedTool === 'dynamite';
-  const activeShape: ShapeId = isDynamiteSelected ? 'cube' : selectedTool;
+  const isMiniDynamiteSelected = selectedTool === 'mini_dynamite';
+  const isAnyDynamiteSelected = isDynamiteSelected || isMiniDynamiteSelected;
+  const isSingleBlockPickMode =
+    isMiniDynamiteSelected || (isDynamiteSelected && dynamiteMode === 'precision');
+  const activeShape: ShapeId = isAnyDynamiteSelected ? 'cube' : selectedTool;
   const isDynamiteLocked =
     localLockBusy ||
     Boolean(team.dynamiteLock?.active && team.dynamiteLock.expiresAtMs > nowTick);
@@ -667,6 +673,8 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   const remoteAvatarsGroupRef = useRef<THREE.Group | null>(null);
   const cannonMatMapRef = useRef<Record<MaterialId, CANNON.Material> | null>(null);
   const highlightTargetIdRef = useRef<string | null>(null);
+  const highlightTargetModeRef = useRef<DynamiteMode | null>(null);
+  const hoverTargetIdRef = useRef<string | null>(null);
 
   const remoteBandMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
   const remoteAimDotGeoRef = useRef<THREE.SphereGeometry | null>(null);
@@ -764,6 +772,16 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     onDone?: () => void;
   } | null>(null);
 
+  const miniAnimRef = useRef<{
+    active: boolean;
+    startedAtMs: number;
+    durationMs: number;
+    targetBlockId: string | null;
+    targetPos: THREE.Vector3;
+    exploded: boolean;
+    onDone?: () => void;
+  } | null>(null);
+
   const blastAnimRef = useRef<{
     active: boolean;
     startedAtMs: number;
@@ -778,6 +796,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     selectedTool,
     activeShape,
     isDynamiteSelected,
+    isMiniDynamiteSelected,
+    isAnyDynamiteSelected,
+    isSingleBlockPickMode,
     dynamiteMode,
     selectedMaterial,
     yawSteps,
@@ -803,6 +824,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     selectedTool,
     activeShape,
     isDynamiteSelected,
+    isMiniDynamiteSelected,
+    isAnyDynamiteSelected,
+    isSingleBlockPickMode,
     dynamiteMode,
     selectedMaterial,
     yawSteps,
@@ -869,14 +893,27 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     }
   }, [manualPower, manualSteerDeg, manualPitchOffset, throwArc, myBasis]);
 
-  // Update highlighted target block ref when confirmation modal opens/closes
+  // Update highlighted target block ref when confirmation opens/closes
   useEffect(() => {
-    if (pendingDynamiteConfirm && pendingDynamiteConfirm.mode === 'precision') {
+    if (
+      pendingDynamiteConfirm &&
+      (pendingDynamiteConfirm.mode === 'precision' || pendingDynamiteConfirm.mode === 'mini')
+    ) {
       highlightTargetIdRef.current = pendingDynamiteConfirm.targetBlockIds[0] ?? null;
+      highlightTargetModeRef.current = pendingDynamiteConfirm.mode;
     } else {
       highlightTargetIdRef.current = null;
+      highlightTargetModeRef.current = null;
     }
   }, [pendingDynamiteConfirm]);
+
+  // Clear hover highlight & pending mini target if switching away from single-block pick mode
+  useEffect(() => {
+    if (!isSingleBlockPickMode) {
+      hoverTargetIdRef.current = null;
+      setPendingDynamiteConfirm((prev) => (prev?.mode === 'mini' ? null : prev));
+    }
+  }, [isSingleBlockPickMode]);
 
   // Reconcile persisted Firestore blocks into the 3D world whenever team.blocks hydrates or changes
   useEffect(() => {
@@ -1033,9 +1070,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   // Publish presence when player switches tool/material
   useEffect(() => {
     if (isSpectating) return;
-    const label = isDynamiteSelected
-      ? 'Держит динамит'
-      : `Зарядил: ${ELEMENT_MAP[activeShape]?.name ?? 'блок'}`;
+    const label = isMiniDynamiteSelected
+      ? 'Держит мини-динамит'
+      : isDynamiteSelected
+        ? 'Держит динамит'
+        : `Зарядил: ${ELEMENT_MAP[activeShape]?.name ?? 'блок'}`;
     emitPresenceSnapshot(label, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTool, selectedMaterial, isSpectating]);
@@ -1086,7 +1125,17 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     lastRemoteLockAnimRef.current = lk.startedAtMs;
 
     const targetVec = new THREE.Vector3(lk.targetPos[0], lk.targetPos[1], lk.targetPos[2]);
-    if (lk.mode === 'precision') {
+    if (lk.mode === 'mini') {
+      soundEngine.playMagnetSnap();
+      miniAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        durationMs: 1150,
+        targetBlockId: lk.targetBlockIds?.[0] ?? null,
+        targetPos: targetVec.clone(),
+        exploded: false,
+      };
+    } else if (lk.mode === 'precision') {
       soundEngine.playDroneDeliver();
       droneAnimRef.current = {
         active: true,
@@ -1204,6 +1253,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       ent.body.type = CANNON.Body.DYNAMIC;
       ent.body.mass = Math.max(0.4, ent.baseMass || 1.2);
       ent.body.updateMassProperties();
+      ent.body.aabbNeedsUpdate = true;
     }
     ent.body.linearDamping = 0.06;
     ent.body.angularDamping = 0.22;
@@ -1429,28 +1479,66 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
   };
 
   /**
-   * Recalculates real structural support after dynamite removes one or more blocks.
-   * Any block that lost physical support below or via remaining connected foundation path
-   * wakes up cleanly, drops mid-air locks/damping, and falls naturally under gravity.
+   * Computes exact rotated world-space half-extents [hx, hy, hz] for an entity's oriented bounding box.
+   */
+  const getWorldHalfExtents = (ent: {
+    body: CANNON.Body;
+    meta: PlacedBlock3D;
+  }): [number, number, number] => {
+    const def = ELEMENT_MAP[ent.meta.shapeId] ?? ELEMENT_MAP.cube;
+    const sc = ent.meta.scale ?? [1, 1, 1];
+    const hx = (def.size[0] * sc[0]) / 2;
+    const hy = (def.size[1] * sc[1]) / 2;
+    const hz = (def.size[2] * sc[2]) / 2;
+    const qx = ent.body.quaternion.x;
+    const qy = ent.body.quaternion.y;
+    const qz = ent.body.quaternion.z;
+    const qw = ent.body.quaternion.w;
+    // Rotation matrix elements from unit quaternion
+    const m00 = 1 - 2 * (qy * qy + qz * qz);
+    const m01 = 2 * (qx * qy - qz * qw);
+    const m02 = 2 * (qx * qz + qy * qw);
+    const m10 = 2 * (qx * qy + qz * qw);
+    const m11 = 1 - 2 * (qx * qx + qz * qz);
+    const m12 = 2 * (qy * qz - qx * qw);
+    const m20 = 2 * (qx * qz - qy * qw);
+    const m21 = 2 * (qy * qz + qx * qw);
+    const m22 = 1 - 2 * (qx * qx + qy * qy);
+    return [
+      Math.abs(m00) * hx + Math.abs(m01) * hy + Math.abs(m02) * hz,
+      Math.abs(m10) * hx + Math.abs(m11) * hy + Math.abs(m12) * hz,
+      Math.abs(m20) * hx + Math.abs(m21) * hy + Math.abs(m22) * hz,
+    ];
+  };
+
+  /**
+   * Recalculates real structural support after dynamite or mini-dynamite removes one or more blocks.
+   * Uses rotated world-space AABBs so rotated beams/slabs/walls never float or false-collapse.
+   * Strictly propagates support via true vertical bearing contact (not lateral magnet glue).
+   * Removes real Cannon-es LockConstraints on unsupported blocks so they fall naturally under gravity.
+   * Returns the number of blocks unlocked to fall.
    */
   const recalculatePostExplosionPhysics = (
     epicenter?: THREE.Vector3,
     blastRadius = DYNAMITE_BLAST_RADIUS,
-  ) => {
+    applyBlastImpulse = false,
+    markForSync = true,
+  ): number => {
     const world = worldRef.current;
-    if (!world) return;
+    if (!world) return 0;
     const nowMs = performance.now();
     const groundedIds = new Set<string>();
+    const halfExtentsMap = new Map<string, [number, number, number]>();
 
-    // 1. Validate foundation constraints strictly against ground/pad height (pad top = 0.40)
+    // 1. Precompute exact rotated half-extents & validate ground/pad support (pad top = 0.40)
     for (const [id, ent] of blockEntitiesRef.current.entries()) {
-      const def = ELEMENT_MAP[ent.meta.shapeId] ?? ELEMENT_MAP.cube;
-      const sc = ent.meta.scale ?? [1, 1, 1];
-      const halfH = (def.size[1] * sc[1]) / 2;
-      const bottomY = ent.body.position.y - halfH;
+      const he = getWorldHalfExtents(ent);
+      halfExtentsMap.set(id, he);
+      const bottomY = ent.body.position.y - he[1];
       const onPadXZ =
         Math.abs(ent.body.position.x) <= 4.7 && Math.abs(ent.body.position.z) <= 3.7;
-      const isActuallyOnPad = onPadXZ && bottomY <= 0.48 && bottomY >= -0.25;
+      const onGroundOutside = !onPadXZ && bottomY <= 0.12 && bottomY >= -0.25;
+      const isActuallyOnPad = onPadXZ && bottomY <= 0.49 && bottomY >= -0.25;
 
       if (!isActuallyOnPad && ent.lockedToFoundation) {
         const fCons = foundationConstraintsRef.current.get(id);
@@ -1460,16 +1548,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         }
         ent.lockedToFoundation = false;
         ent.meta.isFoundation = false;
-        ent.body.linearDamping = 0.08;
-        ent.body.angularDamping = 0.25;
       }
 
-      if (isActuallyOnPad) {
+      if (isActuallyOnPad || onGroundOutside) {
         groundedIds.add(id);
       }
     }
 
-    // 2. BFS structural support graph from grounded blocks through intact lockLinks AND vertical contact
+    // 2. BFS structural support graph from grounded blocks strictly via true vertical bearing contact
     const supportedIds = new Set<string>(groundedIds);
     const queue = Array.from(groundedIds);
 
@@ -1477,33 +1563,23 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       const u = blockEntitiesRef.current.get(upperId);
       const l = blockEntitiesRef.current.get(lowerId);
       if (!u || !l) return false;
-      const uDef = ELEMENT_MAP[u.meta.shapeId] ?? ELEMENT_MAP.cube;
-      const lDef = ELEMENT_MAP[l.meta.shapeId] ?? ELEMENT_MAP.cube;
-      const uSc = u.meta.scale ?? [1, 1, 1];
-      const lSc = l.meta.scale ?? [1, 1, 1];
-      const uBottom = u.body.position.y - (uDef.size[1] * uSc[1]) / 2;
-      const lTop = l.body.position.y + (lDef.size[1] * lSc[1]) / 2;
+      const uHe = halfExtentsMap.get(upperId) ?? [0.3, 0.25, 0.3];
+      const lHe = halfExtentsMap.get(lowerId) ?? [0.3, 0.25, 0.3];
+      const uBottom = u.body.position.y - uHe[1];
+      const lTop = l.body.position.y + lHe[1];
       const vGap = uBottom - lTop;
-      if (vGap < -0.25 || vGap > 0.16) return false;
-      const reachX = (uDef.size[0] * uSc[0] + lDef.size[0] * lSc[0]) * 0.48;
-      const reachZ = (uDef.size[2] * uSc[2] + lDef.size[2] * lSc[2]) * 0.48;
-      return (
-        Math.abs(u.body.position.x - l.body.position.x) <= reachX &&
-        Math.abs(u.body.position.z - l.body.position.z) <= reachZ
-      );
+      // Must be resting on top of lower block (small overlap or tiny tolerance gap)
+      if (vGap < -0.24 || vGap > 0.14) return false;
+      // Require meaningful XZ overlap (not just grazing side edges)
+      const minOverlapX = Math.min(0.06, Math.min(uHe[0], lHe[0]) * 0.25);
+      const minOverlapZ = Math.min(0.06, Math.min(uHe[2], lHe[2]) * 0.25);
+      const overlapX = uHe[0] + lHe[0] - Math.abs(u.body.position.x - l.body.position.x);
+      const overlapZ = uHe[2] + lHe[2] - Math.abs(u.body.position.z - l.body.position.z);
+      return overlapX >= minOverlapX && overlapZ >= minOverlapZ;
     };
 
     while (queue.length > 0) {
       const currId = queue.shift()!;
-      const linked = lockLinksRef.current.get(currId);
-      if (linked) {
-        for (const nId of linked) {
-          if (!supportedIds.has(nId) && blockEntitiesRef.current.has(nId)) {
-            supportedIds.add(nId);
-            queue.push(nId);
-          }
-        }
-      }
       for (const [candId] of blockEntitiesRef.current.entries()) {
         if (supportedIds.has(candId)) continue;
         if (hasVerticalSupport(candId, currId)) {
@@ -1513,28 +1589,50 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       }
     }
 
-    // 3. Keep supported blocks rock-solid STATIC; unlock ONLY unsupported blocks so they fall naturally under gravity
+    // 3. Remove physical Cannon-es LockConstraints involving ANY unsupported block
+    //    so side-glued or formerly stacked pieces can never stay suspended in mid-air!
+    const keptConstraints: typeof lockConstraintsRef.current = [];
+    for (const item of lockConstraintsRef.current) {
+      if (!supportedIds.has(item.idA) || !supportedIds.has(item.idB)) {
+        world.removeConstraint(item.constraint);
+        lockLinksRef.current.get(item.idA)?.delete(item.idB);
+        lockLinksRef.current.get(item.idB)?.delete(item.idA);
+      } else {
+        keptConstraints.push(item);
+      }
+    }
+    lockConstraintsRef.current = keptConstraints;
+
+    // 4. Keep supported blocks rock-solid STATIC; unlock ONLY unsupported blocks so they fall naturally under gravity
+    let droppedCount = 0;
     for (const [id, ent] of blockEntitiesRef.current.entries()) {
       const isSupported = supportedIds.has(id);
 
       if (!isSupported) {
-        // Remove any lingering links to supported blocks before dropping under gravity
+        droppedCount += 1;
         const neighbors = lockLinksRef.current.get(id);
         if (neighbors) {
           for (const nId of Array.from(neighbors)) {
-            if (supportedIds.has(nId)) {
-              neighbors.delete(nId);
-              lockLinksRef.current.get(nId)?.delete(id);
+            lockLinksRef.current.get(nId)?.delete(id);
+            const nEnt = blockEntitiesRef.current.get(nId);
+            if (nEnt) {
+              nEnt.meta.magnetLinks = Array.from(lockLinksRef.current.get(nId) ?? []);
             }
           }
-          ent.meta.magnetLinks = Array.from(neighbors);
+          neighbors.clear();
         }
+        ent.meta.magnetLinks = [];
         unlockEntityDynamic(ent);
+        ent.spawnedAtMs = nowMs;
+        ent.body.linearDamping = 0.06;
+        ent.body.angularDamping = 0.18;
         ent.magnetEnabled = false;
-        ent.magnetSuppressUntilMs = nowMs + 650;
+        ent.magnetSuppressUntilMs = nowMs + 850;
+        ent.body.wakeUp();
         ent.body.velocity.y = Math.min(ent.body.velocity.y, -0.35);
 
-        if (epicenter) {
+        // Apply outward shockwave push ONLY for big thrown area dynamite (never for mini/precision charges!)
+        if (applyBlastImpulse && epicenter) {
           const dx = ent.body.position.x - epicenter.x;
           const dy = ent.body.position.y - epicenter.y;
           const dz = ent.body.position.z - epicenter.z;
@@ -1545,16 +1643,20 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             ent.body.velocity.z += (dz / dist) * push;
           }
         }
-        dirtySyncIdsRef.current.add(id);
-        localModifiedIdsRef.current.add(id);
+        if (markForSync) {
+          dirtySyncIdsRef.current.add(id);
+          localModifiedIdsRef.current.add(id);
+        }
       } else {
-        // Supported block stays completely stationary — zero spontaneous wakeup or flying
+        // Supported block stays completely stationary and undamaged
+        ent.meta.magnetLinks = Array.from(lockLinksRef.current.get(id) ?? []);
         if (ent.meta.settled && ent.meta.onPlot) {
           lockEntityStatic(ent);
         }
       }
     }
     setMagnetLinksCount(countGraphLinks());
+    return droppedCount;
   };
 
   useEffect(() => {
@@ -1579,7 +1681,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           }
         }
         if (removedAny) {
-          recalculatePostExplosionPhysics();
+          setPendingDynamiteConfirm((prev) => {
+            if (!prev || prev.targetBlockIds.length === 0) return prev;
+            const stillExists = prev.targetBlockIds.some((tid) => incomingIds.has(tid));
+            return stillExists ? prev : null;
+          });
         }
         for (const b of blocks) {
           const ent = blockEntitiesRef.current.get(b.id);
@@ -1594,6 +1700,14 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               !b.settled &&
               nowMs - ent.spawnedAtMs < 3500;
             if (isFreshLocalFlying) continue;
+
+            // Never snap-freeze a block we just unlocked to fall after dynamite/mini-dynamite removal
+            const isLocallyFallingAfterBlast =
+              localModifiedIdsRef.current.has(b.id) &&
+              !ent.meta.settled &&
+              ent.body.type === CANNON.Body.DYNAMIC &&
+              nowMs - ent.spawnedAtMs < 6000;
+            if (isLocallyFallingAfterBlast) continue;
 
             if (b.settled || b.ownerId !== myId) {
               const dist = Math.hypot(
@@ -1656,13 +1770,18 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             }
           }
         }
+        // Recalculate support AFTER applying snapshot positions so stale `settled: true`
+        // flags in the deletion snapshot never re-lock newly unsupported blocks in mid-air.
+        if (removedAny) {
+          recalculatePostExplosionPhysics(undefined, 0, false, false);
+        }
       },
       onRemoteReclaim: (tId, blockId) => {
         if (tId !== liveConfigRef.current.team.id) return;
         removeEntity(blockId);
         dirtySyncIdsRef.current.delete(blockId);
         localModifiedIdsRef.current.delete(blockId);
-        recalculatePostExplosionPhysics();
+        recalculatePostExplosionPhysics(undefined, 0, false, false);
       },
     });
   }, [registerRemoteHandlers]);
@@ -1967,7 +2086,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       // Build or update teammate's held block/dynamite mesh in their slingshot
       if (entry.heldKey !== heldKey) {
         if (entry.heldMesh) avatarRoot.remove(entry.heldMesh);
-        if (heldShape === 'dynamite') {
+        if (heldShape === 'mini_dynamite') {
+          entry.heldMesh = createMiniDynamiteMesh3D(0.78);
+        } else if (heldShape === 'dynamite') {
           entry.heldMesh = buildDynamiteBundleMesh(0.85);
         } else {
           const shape = (ELEMENT_MAP[heldShape as ShapeId] ? heldShape : 'brick_block') as ShapeId;
@@ -2197,6 +2318,9 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     scene.add(bandLeft, bandRight);
 
     const buildPreviewMesh = (tool: MaterialStockKey, matId: MaterialId, playerClr: string) => {
+      if (tool === 'mini_dynamite') {
+        return createMiniDynamiteMesh3D(0.95);
+      }
       if (tool === 'dynamite') {
         return buildDynamiteBundleMesh(0.95);
       }
@@ -2308,7 +2432,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       matId: MaterialId,
       playerClr: string,
     ): THREE.Group => {
-      if (tool === 'dynamite') return new THREE.Group();
+      if (tool === 'dynamite' || tool === 'mini_dynamite') return new THREE.Group();
       const g = createElementMesh3D(tool, matId, bank, playerClr);
       g.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
@@ -2354,6 +2478,10 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     const attachedDroneDynamite = buildDynamiteBundleMesh(0.95);
     attachedDroneDynamite.visible = false;
     scene.add(attachedDroneDynamite);
+
+    const attachedMiniDynamite = createMiniDynamiteMesh3D(0.95);
+    attachedMiniDynamite.visible = false;
+    scene.add(attachedMiniDynamite);
 
     const blastSphereMat = new THREE.MeshBasicMaterial({
       color: '#FF6B2C',
@@ -2925,16 +3053,28 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         }
       }
 
-      // Highlight selected precision-dynamite target block
+      // Highlight selected or hovered single-block dynamite / mini-dynamite target
       const hlId = highlightTargetIdRef.current;
-      const hlEnt = hlId ? blockEntitiesRef.current.get(hlId) : undefined;
+      const hovId = !hlId && cfg.isSingleBlockPickMode && !cfg.isDynamiteLocked ? hoverTargetIdRef.current : null;
+      const activeTargetId = hlId ?? hovId;
+      const hlEnt = activeTargetId ? blockEntitiesRef.current.get(activeTargetId) : undefined;
       if (hlEnt) {
         const elSz = ELEMENT_MAP[hlEnt.meta.shapeId]?.size ?? [0.6, 0.5, 0.6];
+        const sc = hlEnt.meta.scale ?? [1, 1, 1];
         precisionHighlightBox.visible = true;
         precisionHighlightBox.position.copy(hlEnt.mesh.position);
         precisionHighlightBox.quaternion.copy(hlEnt.mesh.quaternion);
-        const pulse = 1.12 + Math.sin(elapsed * 10) * 0.08;
-        precisionHighlightBox.scale.set(elSz[0] * pulse, elSz[1] * pulse, elSz[2] * pulse);
+        const hlMat = precisionHighlightBox.material as THREE.MeshBasicMaterial;
+        if (hlId) {
+          hlMat.color.set(highlightTargetModeRef.current === 'mini' ? '#F97316' : '#FF453A');
+          hlMat.opacity = 0.96;
+          const pulse = 1.1 + Math.sin(elapsed * 12) * 0.06;
+          precisionHighlightBox.scale.set(elSz[0] * sc[0] * pulse, elSz[1] * sc[1] * pulse, elSz[2] * sc[2] * pulse);
+        } else {
+          hlMat.color.set(cfg.isMiniDynamiteSelected ? '#FACC15' : '#FF6B6B');
+          hlMat.opacity = 0.72;
+          precisionHighlightBox.scale.set(elSz[0] * sc[0] * 1.06, elSz[1] * sc[1] * 1.06, elSz[2] * sc[2] * 1.06);
+        }
       } else {
         precisionHighlightBox.visible = false;
       }
@@ -2988,12 +3128,19 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 if (Array.isArray(confirmed)) {
                   for (const cid of confirmed) {
                     dirtySyncIdsRef.current.delete(cid);
-                    localModifiedIdsRef.current.delete(cid);
+                    const curEnt = blockEntitiesRef.current.get(cid);
+                    // Keep fall-sync authority until an explosion-dropped block finishes landing
+                    if (!curEnt || curEnt.meta.settled) {
+                      localModifiedIdsRef.current.delete(cid);
+                    }
                   }
                 } else {
                   for (const b of toSync) {
                     dirtySyncIdsRef.current.delete(b.id);
-                    localModifiedIdsRef.current.delete(b.id);
+                    const curEnt = blockEntitiesRef.current.get(b.id);
+                    if (!curEnt || curEnt.meta.settled) {
+                      localModifiedIdsRef.current.delete(b.id);
+                    }
                   }
                 }
               })
@@ -3078,7 +3225,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         !cfg.isSpectating &&
         !cfg.isDynamiteLocked &&
         preset === 'first_person' &&
-        (!cfg.isDynamiteSelected || showThrowDynamiteAim);
+        (!cfg.isAnyDynamiteSelected || showThrowDynamiteAim);
 
       loadedPreviewMesh.visible = showSling && stockCount > 0 && cfg.isMyTurn;
 
@@ -3372,6 +3519,61 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         attachedDroneDynamite.visible = false;
       }
 
+      // Direct Mini-Dynamite mounting preview & armed countdown fuse animation
+      const mAnim = miniAnimRef.current;
+      if (mAnim?.active) {
+        const prog = (nowMs - mAnim.startedAtMs) / Math.max(400, mAnim.durationMs);
+        const liveEnt = mAnim.targetBlockId ? blockEntitiesRef.current.get(mAnim.targetBlockId) : undefined;
+        const mountBase = liveEnt ? liveEnt.mesh.position : mAnim.targetPos;
+        const topOffset = liveEnt ? getWorldHalfExtents(liveEnt)[1] : 0.25;
+        if (prog < 1) {
+          attachedMiniDynamite.visible = true;
+          attachedMiniDynamite.position.set(mountBase.x, mountBase.y + topOffset, mountBase.z);
+          const pulseFreq = 14 + prog * 34;
+          const scPulse = 0.96 + Math.sin(elapsed * pulseFreq) * (0.06 + prog * 0.09);
+          attachedMiniDynamite.scale.setScalar(scPulse);
+          attachedMiniDynamite.traverse((c) => {
+            if (c.userData.isSpark) {
+              const sp = 0.9 + Math.abs(Math.sin(elapsed * 42)) * 1.15;
+              c.scale.setScalar(sp);
+            }
+          });
+        } else if (!mAnim.exploded) {
+          mAnim.exploded = true;
+          mAnim.active = false;
+          attachedMiniDynamite.visible = false;
+          // Tight localized micro-blast strictly around the single destroyed block
+          blastAnimRef.current = {
+            active: true,
+            startedAtMs: nowMs,
+            pos: mountBase.clone(),
+            radius: 0.44,
+            cameraKick: 0.06,
+          };
+          soundEngine.playDynamiteExplosion();
+          mAnim.onDone?.();
+        }
+      } else if (highlightTargetIdRef.current && highlightTargetModeRef.current === 'mini') {
+        const previewEnt = blockEntitiesRef.current.get(highlightTargetIdRef.current);
+        if (previewEnt) {
+          const topOffset = getWorldHalfExtents(previewEnt)[1];
+          attachedMiniDynamite.visible = true;
+          attachedMiniDynamite.position.set(
+            previewEnt.mesh.position.x,
+            previewEnt.mesh.position.y + topOffset,
+            previewEnt.mesh.position.z,
+          );
+          attachedMiniDynamite.scale.setScalar(0.95 + Math.sin(elapsed * 7) * 0.05);
+          attachedMiniDynamite.traverse((c) => {
+            if (c.userData.isSpark) c.scale.setScalar(0.85 + Math.sin(elapsed * 16) * 0.25);
+          });
+        } else {
+          attachedMiniDynamite.visible = false;
+        }
+      } else {
+        attachedMiniDynamite.visible = false;
+      }
+
       const bAnim = blastAnimRef.current;
       if (bAnim?.active) {
         const p = (nowMs - bAnim.startedAtMs) / 520;
@@ -3516,36 +3718,81 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     return { impactPos, affectedIds };
   };
 
-  // Execute Confirmed Dynamite Throw OR Precision Quadcopter Drone Delivery
+  // Execute Confirmed Dynamite Throw, Precision Drone Delivery, OR Direct Mini-Dynamite Charge
   const executeConfirmedDynamite = async () => {
     const pending = pendingDynamiteConfirm;
     if (!pending) return;
     setPendingDynamiteConfirm(null);
 
     const cfg = liveConfigRef.current;
-    if ((cfg.team.materials.dynamite ?? 0) <= 0) {
-      showToast('Динамит закончился! Докупите в магазине.');
+    if (cfg.connectionState === 'offline') {
+      showToast('Нет соединения с сервером — дождитесь переподключения.');
       return;
     }
+
+    const isMini = pending.mode === 'mini';
+    const stockKey: MaterialStockKey = isMini ? 'mini_dynamite' : 'dynamite';
+    if ((cfg.team.materials[stockKey] ?? 0) <= 0) {
+      showToast(
+        isMini
+          ? 'Мини-динамиты закончились! Докупите в магазине.'
+          : 'Динамит закончился! Докупите в магазине.',
+      );
+      return;
+    }
+
+    const singleTargetId = pending.targetBlockIds[0];
+    if ((isMini || pending.mode === 'precision') && !singleTargetId) return;
 
     setLocalLockBusy(true);
     const lockAcquired = await onAcquireDynamiteLock(cfg.team.id, {
       mode: pending.mode,
-      targetBlockIds: pending.targetBlockIds,
+      targetBlockIds: isMini || pending.mode === 'precision' ? [singleTargetId] : pending.targetBlockIds,
       targetPos: pending.targetPos,
-      radius: pending.mode === 'throw' ? DYNAMITE_BLAST_RADIUS : 0.4,
-      durationMs: pending.mode === 'throw' ? 2800 : 3200,
+      radius: pending.mode === 'throw' ? DYNAMITE_BLAST_RADIUS : isMini ? 0.25 : 0.4,
+      durationMs: pending.mode === 'throw' ? 2800 : isMini ? 2200 : 3200,
     });
 
     if (!lockAcquired) {
       setLocalLockBusy(false);
-      showToast('Другой игрок уже устанавливает динамит. Подождите.');
+      showToast('Операция недоступна: другой игрок уже использует динамит или заряд закончился.');
       return;
     }
 
     const targetVec = new THREE.Vector3(...pending.targetPos);
 
-    if (pending.mode === 'throw') {
+    if (pending.mode === 'mini') {
+      soundEngine.playMagnetSnap();
+      emitPresenceSnapshot('Установил мини-динамит', true);
+      miniAnimRef.current = {
+        active: true,
+        startedAtMs: performance.now(),
+        durationMs: 1150,
+        targetBlockId: singleTargetId,
+        targetPos: targetVec,
+        exploded: false,
+        onDone: async () => {
+          try {
+            const ok = await onDetonateDynamiteArea(cfg.team.id, [singleTargetId], 'mini');
+            if (ok) {
+              removeEntity(singleTargetId);
+              // Zero radial blast impulse so remaining supported blocks stay 100% untouched & undamaged
+              const fallenCount = recalculatePostExplosionPhysics(undefined, 0, false);
+              showToast(
+                fallenCount > 0
+                  ? `Мини-динамит уничтожил выбранный элемент! Без опоры упало блоков: ${fallenCount}.`
+                  : 'Мини-динамит уничтожил выбранный элемент. Остальная конструкция цела!',
+              );
+            } else {
+              showToast('Элемент уже удалён или мини-динамит закончился.');
+            }
+          } finally {
+            await onClearDynamiteLock(cfg.team.id);
+            setLocalLockBusy(false);
+          }
+        },
+      };
+    } else if (pending.mode === 'throw') {
       const velVec = pending.launchVel
         ? new THREE.Vector3(...pending.launchVel)
         : computeLaunchVelocity(manualPower / 100, manualSteerDeg, manualPitchOffset, throwArc);
@@ -3569,7 +3816,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               for (const bid of pending.targetBlockIds) {
                 removeEntity(bid);
               }
-              recalculatePostExplosionPhysics(targetVec, DYNAMITE_BLAST_RADIUS);
+              recalculatePostExplosionPhysics(targetVec, DYNAMITE_BLAST_RADIUS, true);
               showToast(
                 pending.targetBlockIds.length > 0
                   ? `Бросок динамита: удалено блоков — ${pending.targetBlockIds.length}!`
@@ -3592,13 +3839,15 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         exploded: false,
         onDone: async () => {
           try {
-            const ok = await onDetonateDynamiteArea(cfg.team.id, pending.targetBlockIds, 'precision');
+            const ok = await onDetonateDynamiteArea(cfg.team.id, [singleTargetId], 'precision');
             if (ok) {
-              for (const bid of pending.targetBlockIds) {
-                removeEntity(bid);
-              }
-              recalculatePostExplosionPhysics(targetVec, 0.85);
-              showToast('Дрон закрепил заряд и удалил блок! Физика опоры пересчитана.');
+              removeEntity(singleTargetId);
+              const fallenCount = recalculatePostExplosionPhysics(undefined, 0, false);
+              showToast(
+                fallenCount > 0
+                  ? `Дрон удалил выбранный блок! Без опоры упало блоков: ${fallenCount}.`
+                  : 'Дрон закрепил заряд и удалил блок! Остальная конструкция цела.',
+              );
             }
           } finally {
             await onClearDynamiteLock(cfg.team.id);
@@ -3615,6 +3864,11 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
     if (cfg.isSpectating || !cfg.isMyTurn || cfg.isDynamiteLocked) return;
     if (cfg.connectionState === 'offline') {
       showToast('Нет соединения с сервером — дождитесь переподключения.');
+      return;
+    }
+
+    if (cfg.isMiniDynamiteSelected) {
+      showToast('Нажмите на нужный блок постройки, чтобы установить на него мини-динамит.');
       return;
     }
 
@@ -3735,13 +3989,19 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
       return;
     }
 
-    // Precision Dynamite mode: tap/click a single misplaced block
-    if (cfg.isDynamiteSelected && cfg.dynamiteMode === 'precision') {
+    // Single-block pick mode: Mini-Dynamite direct mount OR Precision Drone Dynamite
+    if (cfg.isSingleBlockPickMode) {
       const renderer = rendererRef.current;
       const camera = cameraRef.current;
       if (!renderer || !camera) return;
-      if ((cfg.team.materials.dynamite ?? 0) <= 0) {
-        showToast('Динамит закончился! Докупите в магазине.');
+      const isMini = cfg.isMiniDynamiteSelected;
+      const stockKey: MaterialStockKey = isMini ? 'mini_dynamite' : 'dynamite';
+      if ((cfg.team.materials[stockKey] ?? 0) <= 0) {
+        showToast(
+          isMini
+            ? 'Мини-динамиты закончились! Докупите в магазине.'
+            : 'Динамит закончился! Докупите в магазине.',
+        );
         return;
       }
       const rect = renderer.domElement.getBoundingClientRect();
@@ -3760,15 +4020,22 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         const ent = targetId ? blockEntitiesRef.current.get(targetId) : undefined;
         if (targetId && ent) {
           const elName = ELEMENT_MAP[ent.meta.shapeId]?.name ?? 'Блок';
+          if (isMini) soundEngine.playMagnetSnap();
           setPendingDynamiteConfirm({
-            mode: 'precision',
+            mode: isMini ? 'mini' : 'precision',
             targetPos: [ent.body.position.x, ent.body.position.y, ent.body.position.z],
             targetBlockIds: [targetId],
-            label: `Удалить только выбранный элемент: «${elName}»`,
+            label: isMini
+              ? `Мини-динамит на элементе «${elName}»`
+              : `Удалить только выбранный элемент: «${elName}»`,
           });
         }
       } else {
-        showToast('Нажмите на нужный блок, чтобы отправить к нему дрон с динамитом.');
+        showToast(
+          isMini
+            ? 'Нажмите на конкретный блок, чтобы установить на него мини-динамит.'
+            : 'Нажмите на нужный блок, чтобы отправить к нему дрон с динамитом.',
+        );
       }
       return;
     }
@@ -3781,7 +4048,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
 
     if ((cfg.team.materials[cfg.selectedTool] ?? 0) <= 0) {
       showToast(
-        cfg.isDynamiteSelected
+        cfg.isAnyDynamiteSelected
           ? 'Динамит закончился! Докупите в магазине.'
           : 'Этот элемент закончился! Откройте Магазин или соберите упавшие.',
       );
@@ -3855,6 +4122,34 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         0.75,
       );
       return;
+    }
+
+    if (gestureModeRef.current === 'none') {
+      const cfgHover = liveConfigRef.current;
+      if (cfgHover.isSingleBlockPickMode && !cfgHover.isSpectating && !cfgHover.isDynamiteLocked && !highlightTargetIdRef.current) {
+        const renderer = rendererRef.current;
+        const camera = cameraRef.current;
+        if (renderer && camera) {
+          const rect = renderer.domElement.getBoundingClientRect();
+          const mouse = new THREE.Vector2(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1,
+          );
+          const ray = new THREE.Raycaster();
+          ray.setFromCamera(mouse, camera);
+          const meshes = Array.from(blockEntitiesRef.current.values()).map((ent) => ent.mesh);
+          const hits = ray.intersectObjects(meshes, true);
+          let foundId: string | null = null;
+          if (hits.length > 0) {
+            let obj: THREE.Object3D | null = hits[0].object;
+            while (obj && !obj.userData.blockId) obj = obj.parent;
+            foundId = (obj?.userData.blockId as string | undefined) ?? null;
+          }
+          hoverTargetIdRef.current = foundId;
+        }
+      } else if (hoverTargetIdRef.current) {
+        hoverTargetIdRef.current = null;
+      }
     }
 
     if (gestureModeRef.current !== 'aim' || !aimStateRef.current.active) return;
@@ -4016,7 +4311,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         className={`absolute inset-0 z-0 game-canvas-surface touch-none ${
           interactionMode === 'camera'
             ? 'cursor-move'
-            : isDynamiteSelected && dynamiteMode === 'precision'
+            : isSingleBlockPickMode
               ? 'cursor-crosshair'
               : 'cursor-grab active:cursor-grabbing'
         }`}
@@ -4035,13 +4330,17 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
           <Lock className="w-4 h-4 shrink-0" />
           <div className="text-left">
             <div className="font-display font-black text-xs sm:text-sm leading-tight">
-              Установка динамита. Подождите
+              {team.dynamiteLock?.mode === 'mini'
+                ? 'Срабатывает мини-динамит...'
+                : 'Установка динамита. Подождите'}
             </div>
             {team.dynamiteLock?.actorName && (
               <div className="text-[10px] sm:text-[11px] text-white/90 font-semibold">
-                {team.dynamiteLock.mode === 'precision'
-                  ? `Дрон игрока ${team.dynamiteLock.actorName} крепит заряд...`
-                  : `Бросок динамита (${team.dynamiteLock.actorName})...`}
+                {team.dynamiteLock.mode === 'mini'
+                  ? `${team.dynamiteLock.actorName} установил мини-заряд на 1 элемент...`
+                  : team.dynamiteLock.mode === 'precision'
+                    ? `Дрон игрока ${team.dynamiteLock.actorName} крепит заряд...`
+                    : `Бросок динамита (${team.dynamiteLock.actorName})...`}
               </div>
             )}
           </div>
@@ -4388,13 +4687,25 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
             <span>КУРС: {aimHud.yawDeg}°</span>
           </div>
         )}
-        {!aimHud.active && isDynamiteSelected && !isSpectating && !isDynamiteLocked && (
-          <div className="bg-[#D95B4D]/95 border-2 border-white text-white px-3.5 py-1.5 rounded-2xl font-display text-xs font-extrabold shadow-[0_4px_0_#9E2F23] flex items-center gap-2 pointer-events-auto max-w-[92vw]">
-            <Bomb className="w-4 h-4 shrink-0" />
+        {!aimHud.active && isAnyDynamiteSelected && !isSpectating && !isDynamiteLocked && (
+          <div
+            className={`${
+              isMiniDynamiteSelected
+                ? 'bg-[#EA580C]/95 shadow-[0_4px_0_#9A3412]'
+                : 'bg-[#D95B4D]/95 shadow-[0_4px_0_#9E2F23]'
+            } border-2 border-white text-white px-3.5 py-1.5 rounded-2xl font-display text-xs font-extrabold flex items-center gap-2 pointer-events-auto max-w-[92vw]`}
+          >
+            {isMiniDynamiteSelected ? (
+              <Crosshair className="w-4 h-4 shrink-0" />
+            ) : (
+              <Bomb className="w-4 h-4 shrink-0" />
+            )}
             <span>
-              {dynamiteMode === 'throw'
-                ? 'Динамит (Бросок): наведите рогатку и бросьте — разрушит блоки в красном круге.'
-                : 'Динамит (Точечно): нажмите на 1 неверный блок — дрон удалит только его.'}
+              {isMiniDynamiteSelected
+                ? `Мини-динамит (${team.materials.mini_dynamite ?? 0} шт.): нажмите на 1 блок — уничтожит только его, соседние не пострадают.`
+                : dynamiteMode === 'throw'
+                  ? 'Динамит (Бросок): наведите рогатку и бросьте — разрушит блоки в красном круге.'
+                  : 'Динамит (Точечно): нажмите на 1 неверный блок — дрон удалит только его.'}
             </span>
           </div>
         )}
@@ -4614,9 +4925,15 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
               >
                 {inventoryOpen
                   ? '▾ Скрыть панель'
-                  : `▴ ${isDynamiteSelected ? DYNAMITE_DEF.name : activeElement.name} (${activeStock} шт.)`}
+                  : `▴ ${
+                      isMiniDynamiteSelected
+                        ? MINI_DYNAMITE_DEF.name
+                        : isDynamiteSelected
+                          ? DYNAMITE_DEF.name
+                          : activeElement.name
+                    } (${activeStock} шт.)`}
               </button>
-              {!inventoryOpen && !isDynamiteSelected && (
+              {!inventoryOpen && !isAnyDynamiteSelected && (
                 <button
                   onClick={() => {
                     const vel = computeLaunchVelocity(
@@ -4672,22 +4989,38 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                       !isMyTurn ||
                       activeStock <= 0 ||
                       isDynamiteLocked ||
-                      (isDynamiteSelected && dynamiteMode === 'precision')
+                      isSingleBlockPickMode
                     }
                     className="min-h-[40px] px-3.5 rounded-xl bg-[#B7F542] disabled:opacity-45 text-[#7548E8] font-display font-black text-xs shadow-[0_3px_0_#7EB81B] flex items-center gap-1 cursor-pointer shrink-0"
                   >
                     <Flame className="w-3.5 h-3.5" />
-                    <span>{isDynamiteSelected ? 'Бросок' : 'Запуск!'}</span>
+                    <span>
+                      {isMiniDynamiteSelected
+                        ? 'Тап по блоку'
+                        : isDynamiteSelected
+                          ? 'Бросок'
+                          : 'Запуск!'}
+                    </span>
                   </button>
                 </div>
 
-                {/* Row 1: Fine Aim OR Dynamite Mode Selector */}
+                {/* Row 1: Fine Aim OR Dynamite / Mini-Dynamite Mode Selector */}
                 <div
                   className={`${
                     mobileDockTab === 'aim' ? 'flex' : 'hidden sm:flex'
                   } flex-wrap items-center justify-between gap-1.5`}
                 >
-                  {isDynamiteSelected ? (
+                  {isMiniDynamiteSelected ? (
+                    <div className="flex flex-wrap items-center gap-2 bg-orange-50 rounded-xl px-2.5 py-1.5 border border-orange-200">
+                      <Crosshair className="w-3.5 h-3.5 text-[#C2410C] shrink-0" />
+                      <span className="text-[11px] font-black text-[#9A3412]">
+                        Мини-динамит ({team.materials.mini_dynamite ?? 0} шт.):
+                      </span>
+                      <span className="text-[11px] font-bold text-[#7C2D12]">
+                        выберите 1 блок в 3D — удалит только его, верхние без опоры упадут
+                      </span>
+                    </div>
+                  ) : isDynamiteSelected ? (
                     <div className="flex flex-wrap items-center gap-2 bg-rose-50 rounded-xl p-1.5 border border-rose-200">
                       <span className="text-[11px] font-black text-[#9E2F23] px-1">
                         Режим динамита:
@@ -4734,7 +5067,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                     </div>
                   )}
 
-                  {(!isDynamiteSelected || dynamiteMode === 'throw') && (
+                  {(!isAnyDynamiteSelected || (isDynamiteSelected && dynamiteMode === 'throw')) && (
                     <div className="flex flex-wrap items-center gap-2.5 bg-white/90 rounded-xl px-2.5 py-1.5 border border-[#7548E8]/15">
                       <label className="flex items-center gap-1.5 text-[11px] font-extrabold text-[#2E1065]">
                         <span>Сила {manualPower}%</span>
@@ -4775,7 +5108,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                   )}
 
                   <div className="flex items-center gap-1.5">
-                    {!isDynamiteSelected && (
+                    {!isAnyDynamiteSelected && (
                       <>
                         <div className="hidden sm:flex items-center gap-1.5 bg-white/90 rounded-xl px-2 py-1 border border-[#48C9D8]/40">
                           <Magnet className="w-3.5 h-3.5 text-[#7548E8]" />
@@ -4813,7 +5146,7 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                       </>
                     )}
 
-                    {(!isDynamiteSelected || dynamiteMode === 'throw') && (
+                    {(!isAnyDynamiteSelected || (isDynamiteSelected && dynamiteMode === 'throw')) && (
                       <button
                         onClick={() => {
                           const vel = computeLaunchVelocity(
@@ -4880,6 +5213,28 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
                 >
                   <button
                     onClick={() => {
+                      setSelectedTool('mini_dynamite');
+                      setInteractionMode('aim');
+                      soundEngine.playPlace(false);
+                    }}
+                    title="Устанавливается прямо на 1 элемент и уничтожает только его, не повреждая соседние блоки"
+                    className={`min-h-[40px] px-3 py-1.5 rounded-2xl border-2 flex items-center gap-1.5 shrink-0 cursor-pointer transition-transform ${
+                      isMiniDynamiteSelected
+                        ? 'bg-[#EA580C] border-white text-white shadow-[0_3px_0_#9A3412]'
+                        : 'bg-orange-50 border-white text-[#9A3412] hover:bg-orange-100'
+                    } ${(team.materials.mini_dynamite ?? 0) === 0 ? 'opacity-45' : ''}`}
+                  >
+                    <Crosshair className="w-4 h-4 shrink-0" />
+                    <span className="font-display text-xs font-black whitespace-nowrap">
+                      Мини-динамит
+                    </span>
+                    <span className="font-mono text-[11px] font-extrabold tabular-nums">
+                      {team.materials.mini_dynamite ?? 0}
+                    </span>
+                  </button>
+
+                  <button
+                    onClick={() => {
                       setSelectedTool('dynamite');
                       soundEngine.playPlace(false);
                     }}
@@ -4937,8 +5292,51 @@ export const SlingshotArena3D: React.FC<SlingshotArena3DProps> = ({
         </div>
       )}
 
-      {/* DYNAMITE CONFIRMATION POPUP (Both Throw & Precision Drone modes) */}
-      {pendingDynamiteConfirm && (
+      {/* MINI-DYNAMITE FLOATING BAR (Keeps 3D scene open so player sees the mounted charge on the chosen block!) */}
+      {pendingDynamiteConfirm && pendingDynamiteConfirm.mode === 'mini' && (
+        <div className="fixed top-20 sm:top-24 left-1/2 -translate-x-1/2 z-50 w-[min(94vw,460px)] pointer-events-auto">
+          <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl shadow-2xl overflow-hidden">
+            <div className="bg-[#EA580C] px-4 py-2.5 flex items-center justify-between text-white">
+              <div className="flex items-center gap-2 min-w-0">
+                <Crosshair className="w-4 h-4 shrink-0" />
+                <h3 className="font-display font-black text-sm truncate">
+                  {pendingDynamiteConfirm.label}
+                </h3>
+              </div>
+              <button
+                onClick={() => setPendingDynamiteConfirm(null)}
+                aria-label="Снять мини-динамит"
+                className="p-1 rounded-xl bg-white/20 hover:bg-white/30 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <p className="text-[11px] font-semibold text-slate-700 leading-snug">
+                Заряд установлен на 1 элемент. Соседние блоки не пострадают; потерявшие опору — упадут естественно.
+              </p>
+              <div className="flex items-center justify-end gap-2 shrink-0">
+                <button
+                  onClick={() => setPendingDynamiteConfirm(null)}
+                  className="min-h-[38px] px-3 py-1.5 rounded-xl bg-white hover:bg-slate-50 font-display font-bold text-xs text-slate-700 cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  onClick={() => void executeConfirmedDynamite()}
+                  className="min-h-[38px] px-4 py-1.5 rounded-xl bg-[#EA580C] hover:bg-[#C2410C] text-white font-display font-black text-xs shadow-[0_3px_0_#9A3412] flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Flame className="w-3.5 h-3.5" />
+                  <span>Взорвать блок</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DYNAMITE CONFIRMATION POPUP (Throw & Precision Drone modes) */}
+      {pendingDynamiteConfirm && pendingDynamiteConfirm.mode !== 'mini' && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4">
           <div className="bg-[#F5E8D0] border-4 border-white rounded-3xl max-w-md w-full shadow-2xl overflow-hidden">
             <div className="bg-[#D95B4D] px-5 py-4 flex items-center justify-between text-white">

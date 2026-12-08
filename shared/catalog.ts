@@ -371,10 +371,19 @@ export const ELEMENT_MAP: Record<ShapeId, BuildingElementDef> = Object.fromEntri
 export const DYNAMITE_DEF = {
   id: 'dynamite' as const,
   name: 'Динамит',
-  description: 'Точечно удаляет ОДИН неверно установленный блок, не разрушая остальную постройку.',
+  description: 'Разрушает блоки в радиусе броска или удаляет 1 блок с помощью дрона.',
   initialStock: 3,
   shopPackSize: 1,
   shopPrice: 35,
+};
+
+export const MINI_DYNAMITE_DEF = {
+  id: 'mini_dynamite' as const,
+  name: 'Мини-динамит',
+  description: 'Устанавливается прямо на один выбранный элемент и уничтожает только его, не повреждая соседние блоки.',
+  initialStock: 2,
+  shopPackSize: 1,
+  shopPrice: 25,
 };
 
 export const SHOP_CATEGORIES: { id: ShopCategoryId; label: string }[] = [
@@ -430,6 +439,16 @@ export const SHOP_ITEMS: ShopItemDef[] = [
     description: el.description,
   })),
   {
+    key: 'mini_dynamite',
+    name: MINI_DYNAMITE_DEF.name,
+    category: 'dynamite',
+    defaultMaterial: 'brick',
+    packSize: MINI_DYNAMITE_DEF.shopPackSize,
+    price: MINI_DYNAMITE_DEF.shopPrice,
+    description: MINI_DYNAMITE_DEF.description,
+    isDynamite: true,
+  },
+  {
     key: 'dynamite',
     name: DYNAMITE_DEF.name,
     category: 'dynamite',
@@ -473,6 +492,7 @@ export function createInitialTeamMaterials(): Record<MaterialStockKey, number> {
     map[el.id] = el.initialStock;
   }
   map.dynamite = DYNAMITE_DEF.initialStock;
+  map.mini_dynamite = MINI_DYNAMITE_DEF.initialStock;
   return map;
 }
 

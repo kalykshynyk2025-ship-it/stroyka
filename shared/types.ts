@@ -37,7 +37,7 @@ export type MaterialId =
   | 'stone'
   | 'plank';
 
-export type MaterialStockKey = ShapeId | 'dynamite';
+export type MaterialStockKey = ShapeId | 'dynamite' | 'mini_dynamite';
 
 export type ShopCategoryId =
   | 'bricks'
@@ -72,7 +72,7 @@ export type PlotSide = 'south' | 'north' | 'west' | 'east';
 
 export type ThrowArc = 'low' | 'medium' | 'high';
 
-export type DynamiteMode = 'throw' | 'precision';
+export type DynamiteMode = 'throw' | 'precision' | 'mini';
 
 export interface DynamiteLockState {
   active: boolean;

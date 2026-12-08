@@ -33,6 +33,7 @@ import {
   createDynamiteMesh3D,
   createElementMesh3D,
   createMaterialBank,
+  createMiniDynamiteMesh3D,
 } from '../utils/blocks3d.ts';
 
 let cachedThumbnails: Partial<Record<MaterialStockKey, string>> | null = null;
@@ -76,9 +77,16 @@ function generateShopThumbnails(): Partial<Record<MaterialStockKey, string>> {
     const sphere = new THREE.Sphere();
 
     for (const item of SHOP_ITEMS) {
-      const obj = item.isDynamite
-        ? createDynamiteMesh3D()
-        : createElementMesh3D(item.key as Exclude<MaterialStockKey, 'dynamite'>, item.defaultMaterial, bank);
+      const obj =
+        item.key === 'mini_dynamite'
+          ? createMiniDynamiteMesh3D(1.15)
+          : item.key === 'dynamite'
+            ? createDynamiteMesh3D()
+            : createElementMesh3D(
+                item.key as Exclude<MaterialStockKey, 'dynamite' | 'mini_dynamite'>,
+                item.defaultMaterial,
+                bank,
+              );
 
       obj.rotation.set(0.12, -0.58, 0);
       scene.add(obj);
